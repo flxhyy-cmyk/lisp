@@ -1172,6 +1172,43 @@
   (save-common-phrases-adzze *ADZZE_CATS*)
 )
 
+;; ── Helper: keep the display prefix of a text line ───────────
+;; "[BLOCK] " for block-definition text, "[TAG] " for attributes.
+(defun adzze-line-prefix (line ent / p)
+  (cond
+    ((and (>= (strlen line) 8) (= (substr line 1 8) "[BLOCK] "))
+     "[BLOCK] ")
+    ((and ent
+          (= (cdr (assoc 0 (entget ent))) "ATTRIB")
+          (= (substr line 1 1) "[")
+          (setq p (vl-string-search "] " line)))
+     (substr line 1 (+ p 2)))
+    (t "")
+  )
+)
+
+;; ── Helper: auto mapping for the temp category ────────────────
+;; Line i -> phrase i. Lines the user already edited by hand in the
+;; dialog are kept as they are. Extra lines/phrases are left alone.
+(defun adzze-apply-mapping (/ i result line item orig phrase pfx)
+  (setq i 0)
+  (setq result '())
+  (foreach line *ADZZE_TEXT_LINES*
+    (setq item   (nth i *ADZZE_TEXT_DATA*))
+    (setq orig   (if item (caddr item) line))
+    (setq phrase (nth i *ADZZE_CUR_PHRASES*))
+    (if (and phrase (equal line orig))
+      (progn
+        (setq pfx (adzze-line-prefix line (if item (cadr item) nil)))
+        (setq result (append result (list (strcat pfx phrase))))
+      )
+      (setq result (append result (list line)))
+    )
+    (setq i (1+ i))
+  )
+  result
+)
+
 (defun c:adze ()
   (setq ss nil)
   (setq text-ss nil)
@@ -1599,6 +1636,7 @@
     )
   )
   (setq *ADZZE_TEXT_LINES*  (mapcar 'caddr text-data))
+  (setq *ADZZE_TEXT_DATA*   text-data)  ;; original (y ent text) items, used by auto mapping
   (setq *ADZZE_CUR_IDX*     0)
   (setq *ADZZE_COMMON_IDX*  0)
 
@@ -1997,6 +2035,10 @@
                (setq *ADZZE_TEXT_LINES*
                  (subst-nth *ADZZE_CUR_IDX* *adzze-ev* *ADZZE_TEXT_LINES*))
              )
+           )
+           ;; 临时分类：按对应关系自动逐个替换，无需手动点击候选词
+           (if (and *ADZZE_TEXT_LINES* *ADZZE_CUR_PHRASES* (adzze-is-temp-cat))
+             (setq *ADZZE_TEXT_LINES* (adzze-apply-mapping))
            )
            (done_dialog 1)
          )")

@@ -969,6 +969,9 @@
     )
   )
   
+  ;; 已存在的样式若有固定高度，改为0，否则标注文字不会随比例变化
+  (fix-textstyle-height-wbq style-name)
+  
   ;; 基础参数（参考尺寸1000时的值）
   (setq base-text-height 25)  ;; 文字基础值：25
   (setq base-arrow-size 16)   ;; 箭头基础值：16（文字的2倍）
@@ -1154,5 +1157,174 @@
   )
 )
 
+;; ============================================================
+;; WBQ：强制调整已有标注的全局比例（DIMSCALE）
+;; 在每个标注"当前全局比例"的基础上乘以输入的倍数
+;; 文字、箭头、间隙、尺寸界线偏移等会随全局比例整体缩放
+;; ============================================================
+
+;; 读取标注的某个标注变量（按组码）
+;; 优先读标注自身的样式替代(XDATA: ACAD/DSTYLE)，没有则读标注样式
+;; 常用组码: 40=DIMSCALE 41=DIMASZ 140=DIMTXT 147=DIMGAP
+(defun get-dimvar-wbq (ent code / ed xd val style-data)
+  (setq val nil)
+  (setq ed (entget ent '("ACAD")))
+  (setq xd (cdr (assoc -3 ed)))
+  (if xd
+    (progn
+      (setq xd (cdr (assoc "ACAD" xd)))
+      ;; 跳到 "{"
+      (while (and xd (/= (car (car xd)) 1002))
+        (setq xd (cdr xd))
+      )
+      (setq xd (cdr xd))
+      ;; 成对读取：(1070 . 变量号) (类型 . 值)，直到 "}"
+      (while (and xd (/= (car (car xd)) 1002) (not val))
+        (if (= (cdr (car xd)) code)
+          (setq val (cdr (cadr xd)))
+        )
+        (setq xd (cddr xd))
+      )
+    )
+  )
+  ;; 没有替代值，读标注样式里的值
+  (if (not val)
+    (progn
+      (setq style-data (tblsearch "DIMSTYLE" (cdr (assoc 3 ed))))
+      (if style-data
+        (setq val (cdr (assoc code style-data)))
+      )
+    )
+  )
+  val
+)
+
+;; 读取单个标注当前生效的全局比例（DIMSCALE）
+(defun get-dimscale-wbq (ent / val)
+  (setq val (get-dimvar-wbq ent 40))
+  ;; 0 表示按布局视口自动比例，这里按 1 处理
+  (if (or (not val) (<= val 0.0))
+    (setq val 1.0)
+  )
+  val
+)
+
+;; 确保文字样式没有固定高度
+;; 样式高度为 0 时，标注文字才会随 DIMTXT / DIMSCALE 变化；
+;; 只改样式的"默认高度"，已有文字各自保存的高度不受影响
+(defun fix-textstyle-height-wbq (sname / en ed h)
+  (if (and sname (setq en (tblobjname "STYLE" sname)))
+    (progn
+      (setq ed (entget en))
+      (setq h (cdr (assoc 40 ed)))
+      (if (and h (> h 0.000001))
+        (if (entmod (subst (cons 40 0.0) (assoc 40 ed) ed))
+          (princ (strcat "\n已将文字样式 [" sname "] 的固定高度 " (rtos h 2 3)
+                         " 改为 0（使标注文字能随比例变化）"))
+          (princ (strcat "\n无法修改文字样式 [" sname "] 的高度，请手动用 STYLE 命令改为 0"))
+        )
+      )
+    )
+  )
+)
+
+;; 取标注匿名块里的文字实体数据（MTEXT/TEXT）
+(defun get-dimtext-data-wbq (ent / blkname blkent e ed result)
+  (setq blkname (cdr (assoc 2 (entget ent))))
+  (setq result nil)
+  (if (and blkname (setq blkent (tblobjname "BLOCK" blkname)))
+    (progn
+      (setq e (entnext blkent))
+      (while (and e (not result))
+        (setq ed (entget e))
+        (if (member (cdr (assoc 0 ed)) '("MTEXT" "TEXT"))
+          (setq result ed)
+        )
+        (setq e (entnext e))
+      )
+    )
+  )
+  result
+)
+
+;; 标注文字快照：(实际高度 文字样式名 文字内容)
+(defun get-dimtext-snap-wbq (ent / td)
+  (setq td (get-dimtext-data-wbq ent))
+  (if td
+    (list (cdr (assoc 40 td)) (cdr (assoc 7 td)) (cdr (assoc 1 td)))
+    nil
+  )
+)
+
+;@name 调整标注全局比例
+;@group 标注工具
+;@desc 选择已有标注，在其当前全局比例(DIMSCALE)基础上乘以输入的倍数，文字和箭头等整体放大或缩小
+;@require ModelSpace
+;@order 2
+(defun c:WBQ (/ ss factor i ent cur-scale new-scale cnt old-cmdecho old-error undo-on snap0)
+  (if (not *wbq-factor*) (setq *wbq-factor* 1.5))
+
+  (setq old-cmdecho (getvar "CMDECHO"))
+  (setq old-error *error*)
+  (setq undo-on nil)
+
+  ;; 出错或取消时恢复环境
+  (defun *error* (msg)
+    (if undo-on (command "_.UNDO" "_E"))
+    (setvar "CMDECHO" old-cmdecho)
+    (setq *error* old-error)
+    (if (and msg (not (wcmatch (strcase msg) "*BREAK*,*CANCEL*,*QUIT*")))
+      (princ (strcat "\n错误: " msg))
+    )
+    (princ)
+  )
+
+  (princ "\n请选择要调整全局比例的标注: ")
+  (setq ss (ssget '((0 . "DIMENSION"))))
+
+  (if ss
+    (progn
+      (initget 6)  ;; 不允许零和负数
+      (setq factor
+        (getreal
+          (strcat "\n输入比例倍数（1=不变，大于1放大，小于1缩小） <"
+                  (rtos *wbq-factor* 2 2) ">: ")
+        )
+      )
+      (if (not factor) (setq factor *wbq-factor*))
+      (setq *wbq-factor* factor)
+
+      (setvar "CMDECHO" 0)
+      (command "_.UNDO" "_BE")
+      (setq undo-on T)
+
+      (setq cnt 0)
+      (setq i 0)
+      (repeat (sslength ss)
+        (setq ent (ssname ss i))
+        (setq cur-scale (get-dimscale-wbq ent))
+        (setq new-scale (* cur-scale factor))
+        ;; 先确保该标注的文字样式没有固定高度，否则文字不会随全局比例变化
+        (setq snap0 (get-dimtext-snap-wbq ent))
+        (if snap0 (fix-textstyle-height-wbq (cadr snap0)))
+        ;; 用标注替代把该标注的 DIMSCALE 改为新值
+        (command "_.DIMOVERRIDE" "DIMSCALE" new-scale "" ent "")
+        (setq cnt (1+ cnt))
+        (setq i (1+ i))
+      )
+
+      (command "_.UNDO" "_E")
+      (setq undo-on nil)
+      (princ (strcat "\n已调整 " (itoa cnt) " 个标注，全局比例倍数: " (rtos factor 2 2)))
+    )
+    (princ "\n未选择标注。")
+  )
+
+  (setvar "CMDECHO" old-cmdecho)
+  (setq *error* old-error)
+  (princ)
+)
+
 (princ "\nWBB命令已加载。输入 WBB 开始智能标注矩形。")
+(princ "\nWBQ命令已加载。输入 WBQ 调整已有标注的全局比例。")
 (princ)

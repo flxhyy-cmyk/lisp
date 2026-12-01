@@ -1,6 +1,6 @@
 ;@name 查找定位文本
 ;@group 文本编辑
-;@desc 查找图纸中的文字并快速定位。支持全图查找和框选范围查找，点击结果可缩放定位到文字位置(约1/30屏)，按空格返回列表，按ESC退出。全图查找支持缓存加速，支持从剪贴板批量导入关键词。支持自定义标记：定位时按数字键给关键词打标记，并可按标记统计和复制关键词。支持双关联：开启后每个关键词可关联最多2个目标，定位时按空格在两目标间来回切换、右键返回，看全部时按鼠标左键定义关联目标
+;@desc 查找图纸中的文字并快速定位。支持全图查找和框选范围查找，点击结果可缩放定位到文字位置(约1/30屏)，按空格返回列表，按ESC退出。全图查找支持缓存加速，支持从剪贴板批量导入关键词。支持自定义标记：定位时按数字键给关键词打标记，并可按标记统计、复制关键词和汇总生成关键字与标记对应表(可直接粘贴到EXCEL)。支持双关联：开启后每个关键词可关联最多2个目标，定位时按空格在两目标间来回切换、右键返回，看全部时按鼠标左键定义关联目标。支持范围指定：点击备份数据后在弹出的操作框中点击范围指定，框选一个范围，之后的查找只匹配该范围内的文字；备份可在同一操作框中点击改名；主界面点击范围预览可在图纸上用红色矩形框查看当前数据的匹配范围(若已定义第二位置范围，同时用绿色矩形框区分显示)；开启双关联后可指定第二个位置的独立匹配范围，寻找第二个位置时改用该范围
 ;@require ModelSpace
 ;@require Selection
 
@@ -18,6 +18,16 @@
 (setq *wtf-cache* nil)
 ;; 缓存是否有效
 (setq *wtf-cache-valid* nil)
+;; 是否匹配块内文字(T=匹配, nil=只匹配图面上直接存在的文字)
+;; 结果项格式扩展为: (内容 X Y Z 实体名 变换矩阵 块路径)，图面直接文字的后两项为nil
+(setq *wtf-search-blocks* T)
+;; 块定义缓存(每次构建缓存/框选/还原句柄前重置): ((大写块名 基点 文字列表 嵌套块列表) ...)
+(setq *wtf-block-def-cache* nil)
+;; 块遍历的临时输出列表与最大嵌套深度
+(setq *wtf-walk-out* nil)
+(setq *wtf-block-depth-max* 8)
+;; 看全部时的完整结果池(结果项第8项为范围标记: 1=仅范围1 2=仅范围2 3=两范围都在 nil/0=未分范围)
+(setq *wtf-view-pool* nil)
 ;; 批量关键词列表(每项为字符串)
 (setq *wtf-keyword-list* nil)
 ;; 关键词到最后选择匹配项句柄的映射(关联列表: (("关键词" . "句柄") ...))
@@ -37,6 +47,10 @@
 (setq *wtf-keyword-marks* nil)
 ;; 标记统计窗口当前显示的关键词列表
 (setq *wtf-stat-current* nil)
+;; 标记统计窗口当前统计结果，按备份分组: ((备份显示名 ((关键词 . 数量) ...)) ...)，复制时按此分组输出
+(setq *wtf-stat-groups* nil)
+;; 标记统计范围: nil=仅当前备份, T=全部备份(按备份名称分组统计)
+(setq *wtf-stat-all* nil)
 ;; 标记统计窗口上次显示的标记序号(用于数量定义后刷新列表)
 (setq *wtf-stat-last-idx* nil)
 ;; 标记统计窗口点击列表项选中的待定位关键词(为nil时表示非定位退出)
@@ -45,13 +59,26 @@
 (setq *wtf-stat-last-sel* nil)
 ;; 关键词到数量的映射(关联列表: (("关键词" . "数量") ...)，由数量定义功能写入)
 (setq *wtf-keyword-qty* nil)
-;; 备份列表: ((备份名 关键词列表 标记定义 标记开关 标记映射 数量映射 上次搜索 位置映射 滚动位置 双关联映射) ...)
+;; 备份列表: ((备份名 关键词列表 标记定义 标记开关 标记映射 数量映射 上次搜索 位置映射 滚动位置 双关联映射 匹配范围 第二位置范围) ...)
 ;; 备份名用关键词数量命名，如 "15个关键词"
 (setq *wtf-backups* nil)
 ;; 定位缩放比例分母(文字约占屏1/N)，默认1/30，可在主界面点击"定位"按钮从预设值中修改
 (setq *wtf-zoom-denominator* 30)
 ;; 查找匹配模式: "contains"=包含匹配(默认)  "exact"=精确匹配
 (setq *wtf-match-mode* "contains")
+;; 匹配范围 (xmin ymin xmax ymax，WCS坐标)，nil=不限定(全图)；随当前数据和各备份项一起保存
+(setq *wtf-scope-range* nil)
+;; 第二位置范围(格式同上)，仅双关联寻找第二个位置时使用，覆盖上面的匹配范围；nil=沿用匹配范围
+(setq *wtf-scope-range2* nil)
+;; 本次查找实际使用的范围(查找时按关键词是否处于寻找第二个位置的阶段选定，不保存)
+(setq *wtf-scope-active* nil)
+;; 备份显示名映射(关联列表: (("15个关键词" . "项目A") ...))
+;; 备份内部名称按关键词数量命名("N个关键词")，数量相同时自动加序号保证不重复；
+;; 改名只改显示名称，无别名时显示内部名称
+(setq *wtf-backup-aliases* nil)
+;; 当前使用的数据所对应的备份内部名称，nil=当前数据尚未备份
+;; (新导入的数据为nil；切换备份、备份当前数据后指向对应备份；随图纸保存)
+(setq *wtf-current-backup* nil)
 
 ;; ============================================================
 ;;  生成 DCL 对话框
@@ -68,7 +95,7 @@
   ;; ---- 左侧: 批量关键词列表区 ----
   (write-line "    : column {" f)
   (write-line "      : boxed_column {" f)
-  (write-line "        label = \"备份数据 (点击切换):\";" f)
+  (write-line "        label = \"备份数据 (点击操作):\";" f)
   (write-line "        : list_box {" f)
   (write-line "          key = \"backup_list\";" f)
   (write-line "          height = 6;" f)
@@ -104,6 +131,8 @@
   (write-line "      : row {" f)
   (write-line "        : radio_button { key = \"rb_contains\"; label = \"包含匹配\"; }" f)
   (write-line "        : radio_button { key = \"rb_exact\"; label = \"精确匹配\"; }" f)
+  (write-line "        : button { key = \"btn_scope_preview\"; label = \"范围预览\"; width = 12; }" f)
+  (write-line "        : button { key = \"btn_scope2\"; label = \"第二位置范围\"; width = 14; }" f)
   (write-line "      }" f)
   (write-line "      : row {" f)
   (write-line "        : button {" f)
@@ -202,6 +231,13 @@
     )
     (write-line "  : text { label = \"尚未定义标记，请先点击【标记】按钮定义\"; }" f)
   )
+  (write-line "  : row {" f)
+  (write-line "    : text { label = \"统计范围:\"; width = 10; }" f)
+  (write-line "    : radio_row {" f)
+  (write-line "      : radio_button { key = \"stat_scope_cur\"; label = \"当前备份\"; }" f)
+  (write-line "      : radio_button { key = \"stat_scope_all\"; label = \"全部备份(按备份名分组)\"; }" f)
+  (write-line "    }" f)
+  (write-line "  }" f)
   (write-line "  : list_box {" f)
   (write-line "    key = \"stat_list\";" f)
   (write-line "    label = \"含此标记的关键词:\";" f)
@@ -212,6 +248,7 @@
   (write-line "  : row {" f)
   (write-line "    : button { key = \"btn_qty_def\"; label = \"数量定义\"; width = 12; }" f)
   (write-line "    : button { key = \"btn_stat_copy\"; label = \"复制\"; width = 12; }" f)
+  (write-line "    : button { key = \"btn_stat_summary\"; label = \"汇总\"; width = 12; }" f)
   (write-line "    : button { key = \"btn_stat_close\"; label = \"关闭\"; width = 12; is_cancel = true; }" f)
   (write-line "  }" f)
   (write-line "}" f)
@@ -232,7 +269,7 @@
   ;; ---- 管理员密码确认对话框(清除数据前) ----
   (write-line "wtf_admin_confirm : dialog {" f)
   (write-line "  label = \"管理员确认\";" f)
-  (write-line "  : text { label = \"此操作将清除全部已保存的数据，请输入管理员密码确认:\"; alignment = left; }" f)
+  (write-line "  : text { key = \"admin_msg\"; label = \"此操作将清除全部已保存的数据，请输入管理员密码确认 (密码: admin):\"; width = 60; alignment = left; }" f)
   (write-line "  : edit_box {" f)
   (write-line "    key = \"admin_pwd\";" f)
   (write-line "    label = \"密码:\";" f)
@@ -243,6 +280,33 @@
   (write-line "    : button { key = \"admin_ok\"; label = \"确定\"; width = 10; is_default = true; }" f)
   (write-line "    : button { key = \"admin_cancel\"; label = \"取消\"; width = 10; is_cancel = true; }" f)
   (write-line "  }" f)
+  (write-line "}" f)
+
+  ;; ---- 备份操作选择对话框(点击备份项后弹出: 切换/删除/取消) ----
+  (write-line "wtf_backup_choice : dialog {" f)
+  (write-line "  label = \"备份操作\";" f)
+  (write-line "  : text { key = \"bk_msg\"; label = \"\"; width = 80; alignment = left; }" f)
+  (write-line "  : row {" f)
+  (write-line "    : button { key = \"bk_switch\"; label = \"切换此备份\"; width = 12; is_default = true; }" f)
+  (write-line "    : button { key = \"bk_delete\"; label = \"删除此备份\"; width = 12; }" f)
+  (write-line "    : button { key = \"bk_scope\"; label = \"范围指定\"; width = 12; }" f)
+  (write-line "    : button { key = \"bk_scope2\"; label = \"第二位置范围\"; width = 14; }" f)
+  (write-line "    : button { key = \"bk_rename\"; label = \"改名\"; width = 8; }" f)
+  (write-line "    : button { key = \"bk_cancel\"; label = \"取消\"; width = 10; is_cancel = true; }" f)
+  (write-line "  }" f)
+  (write-line "}" f)
+
+  ;; ---- 备份改名对话框 ----
+  (write-line "wtf_backup_rename : dialog {" f)
+  (write-line "  label = \"备份改名\";" f)
+  (write-line "  : edit_box {" f)
+  (write-line "    key = \"bk_new_name\";" f)
+  (write-line "    label = \"新名称:\";" f)
+  (write-line "    edit_width = 30;" f)
+  (write-line "    edit_limit = 40;" f)
+  (write-line "  }" f)
+  (write-line "  : text { key = \"bk_rename_status\"; label = \"\"; width = 40; }" f)
+  (write-line "  ok_cancel;" f)
   (write-line "}" f)
 
   ;; ---- 定位比例设置对话框 ----
@@ -343,11 +407,19 @@
 )
 
 ;; 搜索结果排序: Y值从大到小，X值从小到大
+(defun wtf:group-key (item / tg)
+  (setq tg (nth 7 item))
+  (cond ((equal tg 1) 1) ((equal tg 3) 2) ((equal tg 2) 3) (t 0))
+)
+
 (defun wtf:sort-results (results / )
   (vl-sort results
     (function
       (lambda (a b)
         (cond
+          ;; 先按范围分组: 范围1 -> 两范围都在 -> 范围2
+          ((< (wtf:group-key a) (wtf:group-key b)) T)
+          ((> (wtf:group-key a) (wtf:group-key b)) nil)
           ;; Y值不同: 从大到小
           ((> (nth 2 a) (nth 2 b)) T)
           ((< (nth 2 a) (nth 2 b)) nil)
@@ -367,7 +439,11 @@
   (if (> (strlen content) 45)
     (setq content (strcat (substr content 1 42) "..."))
   )
-  (strcat (itoa idx) ". " content "  |  (" (rtos x 2 1) ", " (rtos y 2 1) ")")
+  (strcat (itoa idx) ". " (cond ((equal (nth 7 item) 1) "[范围1] ")
+                              ((equal (nth 7 item) 2) "[范围2] ")
+                              ((equal (nth 7 item) 3) "[范围1/2] ")
+                              (t ""))
+          (if (nth 6 item) "[块] " "") content "  |  (" (rtos x 2 1) ", " (rtos y 2 1) ")")
 )
 
 ;; 更新列表框显示 (带序号)
@@ -382,11 +458,27 @@
 )
 
 ;; 更新状态栏
-(defun wtf:update-status ( / cnt)
+(defun wtf:update-status ( / cnt tail)
   (setq cnt (length *wtf-results*))
+  (setq tail
+    (cond
+      ((wtf:dual-range-mode)
+        (strcat "  [范围1: "
+                (itoa (length (vl-remove-if-not (function (lambda (r) (member (nth 7 r) '(1 3)))) *wtf-results*)))
+                " 个 / 范围2: "
+                (itoa (length (vl-remove-if-not (function (lambda (r) (member (nth 7 r) '(2 3)))) *wtf-results*)))
+                " 个]"))
+      ((and *wtf-scope-active* *wtf-scope-range2*
+            (equal *wtf-scope-active* *wtf-scope-range2*)
+            (not (equal *wtf-scope-range2* *wtf-scope-range*)))
+        "  [第二位置范围]")
+      ((or *wtf-scope-active* *wtf-scope-range*) "  [已限定范围]")
+      (t "")
+    )
+  )
   (if (= cnt 0)
-    (set_tile "status" "暂无结果，请输入关键词后点击查找")
-    (set_tile "status" (strcat "共找到 " (itoa cnt) " 个结果"))
+    (set_tile "status" (strcat "暂无结果，请输入关键词后点击查找" tail))
+    (set_tile "status" (strcat "共找到 " (itoa cnt) " 个结果" tail))
   )
 )
 
@@ -617,6 +709,8 @@
 (defun wtf:load-keywords-from-clipboard ( / clip-text lines pos start ch)
   (setq clip-text (wtf:get-clipboard))
   (setq *wtf-keyword-list* nil)
+  ;; 新导入的数据尚未备份，不再关联任何备份
+  (setq *wtf-current-backup* nil)
   (setq lines '())
 
   (if (and clip-text (/= clip-text ""))
@@ -665,26 +759,39 @@
   (strcat (itoa n) "个关键词")
 )
 
-;; 备份当前数据，若已有同名备份则覆盖
-(defun wtf:backup-current ( / n name new-list item)
+;; 生成不重复的备份内部名称: 按关键词数量命名，已被占用(内部名或显示名)则加序号 (2)(3)...
+(defun wtf:unique-backup-name (n / base key i)
+  (setq base (wtf:backup-name n))
+  (setq key base)
+  (setq i 2)
+  (while (or (assoc key *wtf-backups*) (wtf:backup-name-taken key ""))
+    (setq key (strcat base "(" (itoa i) ")"))
+    (setq i (1+ i))
+  )
+  key
+)
+
+;; 备份当前数据: 当前数据已对应某个备份则更新该备份(位置不变)，
+;; 否则新建一个备份(数量相同的不同批数据各自独立保存，不会互相覆盖)
+(defun wtf:backup-current ( / key data)
   (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
     (progn
-      (setq n (length *wtf-keyword-list*))
-      (setq name (wtf:backup-name n))
-      ;; 移除同名备份
-      (setq new-list nil)
-      (foreach item *wtf-backups*
-        (if (/= (car item) name)
-          (setq new-list (append new-list (list item)))
-        )
+      (if (and *wtf-current-backup* (assoc *wtf-current-backup* *wtf-backups*))
+        (setq key *wtf-current-backup*)
+        (setq key (wtf:unique-backup-name (length *wtf-keyword-list*)))
       )
-      (setq new-list (append new-list
-        (list (list name *wtf-keyword-list* *wtf-mark-defs* *wtf-mark-enabled*
-                    *wtf-keyword-marks* *wtf-keyword-qty* *wtf-last-search*
-                    *wtf-last-selection* *wtf-keyword-top-idx*
-                    *wtf-dual-selection*))))
-      (setq *wtf-backups* new-list)
-      (princ (strcat "\n[WTF] 已备份当前数据: " name))
+      (setq data
+        (list key *wtf-keyword-list* *wtf-mark-defs* *wtf-mark-enabled*
+              *wtf-keyword-marks* *wtf-keyword-qty* *wtf-last-search*
+              *wtf-last-selection* *wtf-keyword-top-idx*
+              *wtf-dual-selection* *wtf-scope-range* *wtf-scope-range2*))
+      (if (assoc key *wtf-backups*)
+        (setq *wtf-backups*
+          (mapcar '(lambda (it) (if (= (car it) key) data it)) *wtf-backups*))
+        (setq *wtf-backups* (append *wtf-backups* (list data)))
+      )
+      (setq *wtf-current-backup* key)
+      (princ (strcat "\n[WTF] 已备份当前数据: " (wtf:backup-display key)))
       T
     )
     (progn
@@ -698,8 +805,7 @@
 (defun wtf:has-backup ( / name)
   (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
     (progn
-      (setq name (wtf:backup-name (length *wtf-keyword-list*)))
-      (if (assoc name *wtf-backups*) T nil)
+      (if (and *wtf-current-backup* (assoc *wtf-current-backup* *wtf-backups*)) T nil)
     )
     T
   )
@@ -720,6 +826,12 @@
       (setq *wtf-keyword-top-idx* (nth 8 item))
       ;; 双关联映射(第10个字段，旧备份无此字段时为nil)
       (setq *wtf-dual-selection* (nth 9 item))
+      ;; 匹配范围(第11个字段，旧备份无此字段时为nil，即全图)
+      (setq *wtf-scope-range* (nth 10 item))
+      ;; 第二位置范围(第12个字段，旧备份无此字段时为nil)
+      (setq *wtf-scope-range2* (nth 11 item))
+      ;; 当前数据关联到该备份
+      (setq *wtf-current-backup* name)
       (if (null *wtf-last-selection*) (setq *wtf-last-selection* nil))
       (if (null *wtf-keyword-top-idx*) (setq *wtf-keyword-top-idx* ""))
       (if (null *wtf-dual-selection*) (setq *wtf-dual-selection* nil))
@@ -739,17 +851,17 @@
   (setq updated nil)
   (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
     (progn
-      (setq n (length *wtf-keyword-list*))
-      (setq name (wtf:backup-name n))
+      (setq name *wtf-current-backup*)
       (setq new-list nil)
       (foreach item *wtf-backups*
-        (if (and (= (car item) name) (>= (length item) 9))
+        (if (and (equal (car item) name) (>= (length item) 9))
           (progn
             (setq updated T)
             (setq new-list (append new-list
               (list (list name (nth 1 item) (nth 2 item) (nth 3 item)
                           *wtf-keyword-marks* *wtf-keyword-qty* (nth 6 item)
-                          (nth 7 item) (nth 8 item) (nth 9 item)))))
+                          (nth 7 item) (nth 8 item) (nth 9 item)
+                          *wtf-scope-range* *wtf-scope-range2*))))
           )
           (setq new-list (append new-list (list item)))
         )
@@ -767,12 +879,12 @@
   (setq names nil)
   (setq cur-name nil)
   (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
-    (setq cur-name (wtf:backup-name (length *wtf-keyword-list*)))
+    (setq cur-name *wtf-current-backup*)
   )
   (setq cur-idx nil)
   (setq i 0)
   (foreach item *wtf-backups*
-    (setq names (append names (list (car item))))
+    (setq names (append names (list (wtf:backup-display (car item)))))
     (if (and cur-name (= (car item) cur-name))
       (setq cur-idx i)
     )
@@ -844,9 +956,9 @@
 ;;  记录关键词的最后选择(保存实体句柄，跨会话稳定)
 ;;  句柄(组码5)随DWG持久化，不随ssget顺序变化而偏移
 ;; ============================================================
-(defun wtf:save-selection (keyword ent / handle filtered)
-  ;; 获取实体句柄(组码5，随DWG持久化)
-  (setq handle (cdr (assoc 5 (entget ent))))
+(defun wtf:save-selection (keyword item / handle filtered)
+  ;; 获取结果项句柄(图面文字=组码5；块内文字=外层块句柄>文字句柄，随DWG持久化)
+  (setq handle (wtf:item-handle item))
   (if handle
     (progn
       (setq filtered
@@ -875,7 +987,7 @@
           (setq ent (nth 4 item))
           (if ent
             (progn
-              (setq h (cdr (assoc 5 (entget ent))))
+              (setq h (wtf:item-handle item))
               (if (and h (= h handle))
                 (setq found item))))))))
   found
@@ -949,6 +1061,9 @@
 ;; 按句柄查找实体并构造定位item (文字内容 X Y Z 实体名)
 ;; 实体已删除或句柄无效时返回 nil
 (defun wtf:dual-find-item (handle / ent content ins-pt)
+  (if (and handle (/= handle "") (vl-string-search ">" handle))
+    ;; 块内文字: 句柄串含 ">"，沿外层块路径还原
+    (wtf:find-nested-item handle)
   (if (and handle (/= handle ""))
     (progn
       (setq ent (handent handle))
@@ -961,6 +1076,7 @@
       )
     )
     nil
+  )
   )
 )
 
@@ -1001,12 +1117,16 @@
       (vlax-ldata-put dict "backups" *wtf-backups*)
       (vlax-ldata-put dict "zoom-denominator" *wtf-zoom-denominator*)
       (vlax-ldata-put dict "match-mode" *wtf-match-mode*)
+      (vlax-ldata-put dict "scope-range" *wtf-scope-range*)
+      (vlax-ldata-put dict "scope-range2" *wtf-scope-range2*)
+      (vlax-ldata-put dict "backup-aliases" *wtf-backup-aliases*)
+      (vlax-ldata-put dict "current-backup" *wtf-current-backup*)
     )
   )
 )
 
 ;; 从图纸加载数据
-(defun wtf:load-data ( / dict)
+(defun wtf:load-data ( / dict cur-item)
   (setq dict (wtf:get-data-dict))
   (if dict
     (progn
@@ -1023,6 +1143,28 @@
       (setq *wtf-backups* (vlax-ldata-get dict "backups" nil))
       (setq *wtf-zoom-denominator* (vlax-ldata-get dict "zoom-denominator" 30))
       (setq *wtf-match-mode* (vlax-ldata-get dict "match-mode" "contains"))
+      (setq *wtf-scope-range* (vlax-ldata-get dict "scope-range" nil))
+      (setq *wtf-scope-range2* (vlax-ldata-get dict "scope-range2" nil))
+      (if (not (and (listp *wtf-scope-range2*) (= (length *wtf-scope-range2*) 4)))
+        (setq *wtf-scope-range2* nil))
+      (setq *wtf-backup-aliases* (vlax-ldata-get dict "backup-aliases" nil))
+      (if (not (listp *wtf-backup-aliases*)) (setq *wtf-backup-aliases* nil))
+      (setq *wtf-current-backup* (vlax-ldata-get dict "current-backup" nil))
+      ;; 关联的备份必须存在
+      (if (and *wtf-current-backup* (not (assoc *wtf-current-backup* *wtf-backups*)))
+        (setq *wtf-current-backup* nil)
+      )
+      ;; 兼容旧数据: 尚无关联记录时，若同数量备份的关键词与当前完全一致，视为同一份数据
+      (if (and (null *wtf-current-backup*) *wtf-keyword-list*)
+        (progn
+          (setq cur-item (assoc (wtf:backup-name (length *wtf-keyword-list*)) *wtf-backups*))
+          (if (and cur-item (equal (nth 1 cur-item) *wtf-keyword-list*))
+            (setq *wtf-current-backup* (car cur-item))
+          )
+        )
+      )
+      (if (not (and (listp *wtf-scope-range*) (= (length *wtf-scope-range*) 4)))
+        (setq *wtf-scope-range* nil))
       (if (null *wtf-keyword-list*) (setq *wtf-keyword-list* nil))
       (if (null *wtf-last-selection*) (setq *wtf-last-selection* nil))
       (if (null *wtf-dual-enabled*) (setq *wtf-dual-enabled* "0"))
@@ -1042,7 +1184,7 @@
   ;; 从备份列表中移除当前数据对应的备份项(如果有)
   (setq cur-name nil)
   (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
-    (setq cur-name (wtf:backup-name (length *wtf-keyword-list*)))
+    (setq cur-name *wtf-current-backup*)
   )
   (if cur-name
     (progn
@@ -1053,9 +1195,12 @@
         )
       )
       (setq *wtf-backups* new-list)
+      (setq *wtf-backup-aliases*
+        (vl-remove-if '(lambda (p) (= (car p) cur-name)) *wtf-backup-aliases*))
     )
   )
   (setq *wtf-keyword-list* nil)
+  (setq *wtf-current-backup* nil)
   (setq *wtf-last-selection* nil)
   (setq *wtf-dual-enabled* "0")
   (setq *wtf-dual-selection* nil)
@@ -1065,6 +1210,8 @@
   (setq *wtf-mark-enabled* "0")
   (setq *wtf-keyword-marks* nil)
   (setq *wtf-keyword-qty* nil)
+  (setq *wtf-scope-range* nil)
+  (setq *wtf-scope-range2* nil)
   (setq *wtf-cache* nil)
   (setq *wtf-cache-valid* nil)
   ;; 重新保存数据以持久化剩余的备份
@@ -1072,12 +1219,18 @@
 )
 
 ;; 管理员密码确认: 弹出密码输入对话框，输入admin正确才返回T
-(defun wtf:admin-verify ( / dcl_id ret)
+(defun wtf:admin-verify ( )
+  (wtf:admin-verify-msg nil)
+)
+
+;; 带自定义提示文字的管理员密码确认(msg 为 nil 时使用对话框默认提示)
+(defun wtf:admin-verify-msg (msg / dcl_id ret)
   (setq ret 0)
   (setq dcl_id (load_dialog *wtf-dcl-file*))
   (if (not (new_dialog "wtf_admin_confirm" dcl_id))
     (princ "\n[WTF] 管理员确认对话框加载失败")
     (progn
+      (if msg (set_tile "admin_msg" msg))
       (action_tile "admin_ok"
         "(if (= (get_tile \"admin_pwd\") \"admin\") (done_dialog 1) (set_tile \"admin_pwd\" \"\"))")
       (action_tile "admin_cancel" "(done_dialog 0)")
@@ -1090,11 +1243,779 @@
 )
 
 ;; ============================================================
+;;  双范围分组
+;;  双关联开启且设置了第二位置范围时，查找结果同时包含范围1(匹配范围)和
+;;  范围2(第二位置范围)内的文字，每项带范围标记(结果项第8项)，列表按范围分组显示:
+;;  1=仅范围1  2=仅范围2  3=两个范围都在。范围1未设置时视为整张图。
+;; ============================================================
+(defun wtf:dual-range-mode ()
+  (and (= *wtf-dual-enabled* "1") *wtf-scope-range2* T)
+)
+
+;; 点是否在矩形范围内，范围为nil视为不限定
+(defun wtf:in-rect (x y rng)
+  (or (null rng)
+      (and (>= x (nth 0 rng)) (<= x (nth 2 rng))
+           (>= y (nth 1 rng)) (<= y (nth 3 rng))))
+)
+
+;; 返回点的范围标记: 双范围模式 1/2/3，点不在任何范围返回nil；
+;; 非双范围模式沿用原逻辑，在范围内返回0(不标记)，否则nil
+(defun wtf:scope-tag (x y / in1 in2)
+  (cond
+    ((wtf:dual-range-mode)
+      (setq in1 (wtf:in-rect x y *wtf-scope-range*))
+      (setq in2 (wtf:in-rect x y *wtf-scope-range2*))
+      (cond ((and in1 in2) 3) (in2 2) (in1 1) (t nil))
+    )
+    ((wtf:pt-in-scope x y) 0)
+    (t nil)
+  )
+)
+
+;; 给结果项加范围标记(第8项)
+(defun wtf:tag-item (item tag)
+  (if (and tag (> tag 0))
+    (list (nth 0 item) (nth 1 item) (nth 2 item) (nth 3 item)
+          (nth 4 item) (nth 5 item) (nth 6 item) tag)
+    item
+  )
+)
+
+;; 取某阶段可作为目标的候选: 返回 (阶段 候选列表)
+;; 阶段2: 已有有效第1个目标、还缺第2个 -> 排除第1个目标本身，双范围模式下只留范围2
+;; 阶段1: 其余情况 -> 双范围模式下尚无第1个目标时只留范围1，否则不过滤
+(defun wtf:phase-candidates (keyword results / rec d1 d2)
+  (setq rec (wtf:get-dual-selection keyword))
+  (setq d1 (if rec (wtf:dual-find-item (nth 0 rec)) nil))
+  (setq d2 (if rec (wtf:dual-find-item (nth 1 rec)) nil))
+  (cond
+    ((and d1 (null d2))
+      (list 2
+        (vl-remove-if-not
+          (function
+            (lambda (r)
+              (and (/= (wtf:item-handle r) (nth 0 rec))
+                   (or (not (wtf:dual-range-mode))
+                       (member (nth 7 r) '(2 3))))))
+          results))
+    )
+    (t
+      (list 1
+        (if (and (wtf:dual-range-mode) (null d1))
+          (vl-remove-if-not
+            (function (lambda (r) (member (nth 7 r) '(1 3))))
+            results)
+          results))
+    )
+  )
+)
+
+;; ============================================================
+;;  范围指定: 限定后续匹配只考虑指定矩形范围内的文字
+;;  范围格式 (xmin ymin xmax ymax)，WCS坐标；nil=不限定(全图)
+;;  判断依据: 文字插入点(组码10)是否落在范围内
+;; ============================================================
+(defun wtf:pt-in-scope (x y)
+  (or (null *wtf-scope-active*)
+      (and (>= x (nth 0 *wtf-scope-active*))
+           (<= x (nth 2 *wtf-scope-active*))
+           (>= y (nth 1 *wtf-scope-active*))
+           (<= y (nth 3 *wtf-scope-active*))
+      )
+  )
+)
+
+;; 关键词是否正在寻找第二个位置: 双关联已开启，且已有有效的第一个目标、尚无有效的第二个目标
+(defun wtf:second-pending (keyword / rec)
+  (and (= *wtf-dual-enabled* "1")
+       keyword
+       (/= keyword "")
+       (setq rec (wtf:get-dual-selection keyword))
+       (wtf:dual-find-item (nth 0 rec))
+       (null (wtf:dual-find-item (nth 1 rec)))
+  )
+)
+
+;; 选定本次查找使用的范围: 寻找第二个位置且指定了第二位置范围则用它(覆盖匹配范围)，否则用匹配范围
+(defun wtf:select-range (keyword)
+  (if (and *wtf-scope-range2* (wtf:second-pending keyword))
+    *wtf-scope-range2*
+    *wtf-scope-range*
+  )
+)
+
+;; 按当前使用的范围，从全图缓存重新取该关键词的结果(看全部中途切换到第二位置范围时使用)
+(defun wtf:refilter-results (keyword / res item)
+  (if (not *wtf-cache-valid*)
+    (wtf:build-cache)
+  )
+  (setq res nil)
+  (foreach item *wtf-cache*
+    (if (and (wtf:text-match keyword (nth 0 item))
+             (wtf:pt-in-scope (nth 1 item) (nth 2 item)))
+      (setq res (append res (list item)))
+    )
+  )
+  (setq *wtf-results* (wtf:sort-results res))
+  *wtf-results*
+)
+
+;; 引导用户在图中指定范围(两个对角点)
+;; 返回: (xmin ymin xmax ymax) 新范围 / 'clear 清除范围 / 'cancel 取消(回车或ESC，范围不变)
+(defun wtf:pick-scope (tip / pt1 pt2 p1 p2)
+  (initget "Clear")
+  (setq pt1 (vl-catch-all-apply 'getpoint
+              (list (strcat "\n指定" tip "的第一个角点 或 [清除范围(C)]: "))))
+  (cond
+    ((vl-catch-all-error-p pt1) 'cancel)
+    ((null pt1) 'cancel)
+    ((= (type pt1) 'STR) 'clear)
+    (t
+      (setq pt2 (vl-catch-all-apply 'getcorner (list pt1 "\n指定对角点: ")))
+      (if (or (vl-catch-all-error-p pt2) (null pt2))
+        'cancel
+        (progn
+          (setq p1 (trans pt1 1 0))
+          (setq p2 (trans pt2 1 0))
+          (list (min (car p1) (car p2)) (min (cadr p1) (cadr p2))
+                (max (car p1) (car p2)) (max (cadr p1) (cadr p2)))
+        )
+      )
+    )
+  )
+)
+
+;; 在图中为一个范围创建临时矩形框(闭合多段线，带宽度)及标注文字(R1/R2，用ASCII避免字体缺失)
+;; color: 颜色号  wid-ratio: 线宽占范围边长比例  label: 标注文字  above: T=标注在框上方 nil=框下方
+;; 返回新建实体名列表
+(defun wtf:preview-draw-range (rng color wid-ratio label above / x1 y1 x2 y2 side wid th ty ents e)
+  (setq x1 (nth 0 rng))
+  (setq y1 (nth 1 rng))
+  (setq x2 (nth 2 rng))
+  (setq y2 (nth 3 rng))
+  (setq side (max (- x2 x1) (- y2 y1)))
+  (if (<= side 1e-9) (setq side 10.0))
+  (setq wid (* side wid-ratio))
+  (setq th (* side 0.03))
+  (setq ents nil)
+  (setq e
+    (entmakex
+      (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") '(100 . "AcDbPolyline")
+            (cons 62 color)
+            (cons 90 4) (cons 70 1) (cons 43 wid)
+            (list 10 x1 y1) (list 10 x2 y1) (list 10 x2 y2) (list 10 x1 y2))))
+  (if e (setq ents (cons e ents)))
+  ;; 标注文字: 范围1放在框上方，范围2放在框下方，两范围重合时也不会叠在一起
+  (setq ty (if above (+ y2 wid (* th 0.3)) (- y1 wid (* th 1.3))))
+  (setq e
+    (entmakex
+      (list '(0 . "TEXT") '(100 . "AcDbEntity") (cons 62 color)
+            '(100 . "AcDbText")
+            (list 10 x1 ty 0.0) (cons 40 th) (cons 1 label))))
+  (if e (setq ents (cons e ents)))
+  ents
+)
+
+;; 范围预览: 返回图纸，缩放到当前数据的范围，并用临时矩形框标出
+;;   红色矩形框(R1) = 匹配范围；绿色矩形框(R2) = 第二位置范围(缓存数据中定义了才显示)
+;; 按空格/回车/鼠标右键返回主界面，按ESC退出；返回前一定删除临时图形
+;; 返回 'back 或 'exit
+(defun wtf:preview-scope ( / r1 r2 rs ux1 uy1 ux2 uy2 side pad ents input done result)
+  (setq result 'back)
+  (setq r1 *wtf-scope-range*)
+  (setq r2 *wtf-scope-range2*)
+  (if (and (null r1) (null r2))
+    (princ "\n[WTF] 当前数据未指定匹配范围")
+    (progn
+      ;; 缩放目标: 已定义范围的并集
+      (setq rs (vl-remove nil (list r1 r2)))
+      (setq ux1 (apply 'min (mapcar '(lambda (r) (nth 0 r)) rs)))
+      (setq uy1 (apply 'min (mapcar '(lambda (r) (nth 1 r)) rs)))
+      (setq ux2 (apply 'max (mapcar '(lambda (r) (nth 2 r)) rs)))
+      (setq uy2 (apply 'max (mapcar '(lambda (r) (nth 3 r)) rs)))
+      (setq side (max (- ux2 ux1) (- uy2 uy1)))
+      (if (<= side 1e-9) (setq side 10.0))
+      (setq pad (* side 0.1))
+      ;; 缩放到范围(四周留10%边距)，范围为WCS坐标，ZOOM需要UCS坐标
+      (command "_.ZOOM" "_W"
+               "_non" (trans (list (- ux1 pad) (- uy1 pad) 0.0) 0 1)
+               "_non" (trans (list (+ ux2 pad) (+ uy2 pad) 0.0) 0 1))
+      ;; 临时矩形框: 范围1红色(R1)；范围2绿色(R2)，线宽减半并后画，两范围重合时仍可区分
+      (setq ents nil)
+      (if r1
+        (setq ents (append ents (wtf:preview-draw-range r1 1 0.004 "R1" T))))
+      (if r2
+        (setq ents (append ents (wtf:preview-draw-range r2 3 0.002 "R2" nil))))
+      (if ents
+        (cond
+          ((and r1 r2)
+            (princ "\n[WTF] 红色矩形框(R1)为匹配范围，绿色矩形框(R2)为第二位置范围，按【空格】/【回车】/鼠标右键返回，按【ESC】退出")
+            (if (/= *wtf-dual-enabled* "1")
+              (princ "\n[WTF] 提示: 当前未开启双关联，第二位置范围暂不生效"))
+          )
+          (r1
+            (princ "\n[WTF] 红色矩形框(R1)为当前数据的匹配范围，按【空格】/【回车】/鼠标右键返回，按【ESC】退出")
+          )
+          (t
+            (princ "\n[WTF] 当前数据未指定匹配范围(全图)；绿色矩形框(R2)为第二位置范围，按【空格】/【回车】/鼠标右键返回，按【ESC】退出")
+            (if (/= *wtf-dual-enabled* "1")
+              (princ "\n[WTF] 提示: 当前未开启双关联，第二位置范围暂不生效"))
+          )
+        )
+        (princ "\n[WTF] 矩形框创建失败，请确认当前图层可用")
+      )
+      (setq done nil)
+      (while (not done)
+        (setq input (vl-catch-all-apply 'grread (list T)))
+        (cond
+          ;; ESC 可能触发错误，视为退出
+          ((vl-catch-all-error-p input)
+            (setq result 'exit)
+            (setq done T)
+          )
+          ;; 鼠标右键: 返回
+          ((= (car input) 25)
+            (setq done T)
+          )
+          ;; 键盘: 空格(32)/回车(13)返回，ESC(27)退出
+          ((= (car input) 2)
+            (cond
+              ((member (cadr input) '(32 13)) (setq done T))
+              ((= (cadr input) 27)
+                (setq result 'exit)
+                (setq done T)
+              )
+            )
+          )
+        )
+      )
+      ;; 删除临时矩形框和标注文字
+      (foreach e ents
+        (if (and e (entget e))
+          (entdel e)
+        )
+      )
+    )
+  )
+  result
+)
+
+;; 读取指定备份保存的匹配范围(无则nil)
+(defun wtf:backup-scope (name / item)
+  (setq item (assoc name *wtf-backups*))
+  (if item (nth 10 item) nil)
+)
+
+;; 设置指定备份的匹配范围；若该备份正是当前使用的数据，同时更新当前范围
+(defun wtf:set-backup-scope (name rng / cur-name new-list item)
+  (setq cur-name nil)
+  (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
+    (setq cur-name *wtf-current-backup*)
+  )
+  (setq new-list nil)
+  (foreach item *wtf-backups*
+    (if (= (car item) name)
+      (setq new-list (append new-list
+        (list (list (nth 0 item) (nth 1 item) (nth 2 item) (nth 3 item) (nth 4 item)
+                    (nth 5 item) (nth 6 item) (nth 7 item) (nth 8 item) (nth 9 item)
+                    rng (nth 11 item)))))
+      (setq new-list (append new-list (list item)))
+    )
+  )
+  (setq *wtf-backups* new-list)
+  (if (and cur-name (= cur-name name))
+    (setq *wtf-scope-range* rng)
+  )
+  (wtf:save-data)
+)
+
+;; 读取指定备份保存的第二位置范围(无则nil)
+(defun wtf:backup-scope2 (name / item)
+  (setq item (assoc name *wtf-backups*))
+  (if item (nth 11 item) nil)
+)
+
+;; 设置指定备份的第二位置范围；若该备份正是当前使用的数据，同时更新当前第二位置范围
+(defun wtf:set-backup-scope2 (name rng / cur-name new-list item)
+  (setq cur-name nil)
+  (if (and *wtf-keyword-list* (> (length *wtf-keyword-list*) 0))
+    (setq cur-name *wtf-current-backup*)
+  )
+  (setq new-list nil)
+  (foreach item *wtf-backups*
+    (if (= (car item) name)
+      (setq new-list (append new-list
+        (list (list (nth 0 item) (nth 1 item) (nth 2 item) (nth 3 item) (nth 4 item)
+                    (nth 5 item) (nth 6 item) (nth 7 item) (nth 8 item) (nth 9 item)
+                    (nth 10 item) rng))))
+      (setq new-list (append new-list (list item)))
+    )
+  )
+  (setq *wtf-backups* new-list)
+  (if (and cur-name (= cur-name name))
+    (setq *wtf-scope-range2* rng)
+  )
+  (wtf:save-data)
+)
+
+;; ============================================================
+;;  备份改名: 备份内部以"N个关键词"为标识(切换/同步/覆盖都依赖它)，
+;;  改名只设置显示名称(别名)，不改内部标识，避免打断标记同步
+;; ============================================================
+;; 备份显示名: 有别名用别名，否则用内部名称
+(defun wtf:backup-display (key / pair)
+  (setq pair (assoc key *wtf-backup-aliases*))
+  (if (and pair (cdr pair) (/= (cdr pair) ""))
+    (cdr pair)
+    key
+  )
+)
+
+;; 新名称是否与其他备份的显示名重复
+(defun wtf:backup-name-taken (new-name key / item taken)
+  (setq taken nil)
+  (foreach item *wtf-backups*
+    (if (and (/= (car item) key)
+             (= (wtf:backup-display (car item)) new-name))
+      (setq taken T)
+    )
+  )
+  taken
+)
+
+;; 设置备份显示名(别名为空或与内部名称相同时移除别名)
+(defun wtf:set-backup-alias (key alias)
+  (setq *wtf-backup-aliases*
+    (vl-remove-if '(lambda (p) (= (car p) key)) *wtf-backup-aliases*))
+  (if (and alias (/= alias "") (/= alias key))
+    (setq *wtf-backup-aliases*
+      (append *wtf-backup-aliases* (list (cons key alias))))
+  )
+  (wtf:save-data)
+)
+
+;; 改名对话框: 输入新名称，空名称或与其他备份重名时提示并保持对话框
+(defun wtf:backup-rename-dialog (key / dcl_id ret new-name old-disp)
+  (setq old-disp (wtf:backup-display key))
+  (setq new-name "")
+  (setq dcl_id (load_dialog *wtf-dcl-file*))
+  (if (not (new_dialog "wtf_backup_rename" dcl_id))
+    (princ "\n[WTF] 改名对话框加载失败")
+    (progn
+      (set_tile "bk_new_name" old-disp)
+      (set_tile "bk_rename_status" (strcat "当前名称: " old-disp))
+      (mode_tile "bk_new_name" 2)
+      (action_tile "accept"
+        "(setq new-name (wtf:trim-string (get_tile \"bk_new_name\")))
+         (cond
+           ((= new-name \"\")
+             (set_tile \"bk_rename_status\" \"名称不能为空\"))
+           ((wtf:backup-name-taken new-name key)
+             (set_tile \"bk_rename_status\" \"该名称已被其他备份使用\"))
+           (t (done_dialog 1)))")
+      (action_tile "cancel" "(done_dialog 0)")
+      (setq ret (start_dialog))
+      (if (= ret 1)
+        (progn
+          (wtf:set-backup-alias key new-name)
+          (princ (strcat "\n[WTF] 备份已改名: " old-disp " -> " new-name))
+        )
+        (princ "\n[WTF] 已取消改名")
+      )
+    )
+  )
+  (unload_dialog dcl_id)
+  (princ)
+)
+
+;; 备份操作选择: 弹出对话框，返回 1=切换此备份 2=删除此备份 3=范围指定 4=改名 5=第二位置范围 0=取消
+(defun wtf:backup-choice (name / dcl_id ret)
+  (setq ret 0)
+  (setq dcl_id (load_dialog *wtf-dcl-file*))
+  (if (new_dialog "wtf_backup_choice" dcl_id)
+    (progn
+      (set_tile "bk_msg" (strcat "所选备份: " (wtf:backup-display name) "    匹配范围: "
+                                 (if (wtf:backup-scope name) "已指定" "未指定(全图)")
+                                 "    第二位置范围: "
+                                 (if (wtf:backup-scope2 name) "已指定" "未指定")))
+      (action_tile "bk_switch" "(done_dialog 1)")
+      (action_tile "bk_delete" "(done_dialog 2)")
+      (action_tile "bk_scope" "(done_dialog 3)")
+      (action_tile "bk_scope2" "(done_dialog 5)")
+      (action_tile "bk_rename" "(done_dialog 4)")
+      (action_tile "bk_cancel" "(done_dialog 0)")
+      (setq ret (start_dialog))
+    )
+    (princ "\n[WTF] 备份操作对话框加载失败")
+  )
+  (unload_dialog dcl_id)
+  ret
+)
+
+;; 删除指定名称的备份(仅删除备份项，不影响当前正在使用的数据)
+(defun wtf:delete-backup (name / new-list item disp)
+  (setq disp (wtf:backup-display name))
+  (setq new-list nil)
+  (foreach item *wtf-backups*
+    (if (/= (car item) name)
+      (setq new-list (append new-list (list item)))
+    )
+  )
+  (setq *wtf-backups* new-list)
+  (setq *wtf-backup-aliases*
+    (vl-remove-if '(lambda (p) (= (car p) name)) *wtf-backup-aliases*))
+  (if (equal *wtf-current-backup* name)
+    (setq *wtf-current-backup* nil)
+  )
+  (wtf:save-data)
+  (princ (strcat "\n[WTF] 已删除备份: " disp))
+)
+
+;; ============================================================
+;;  块内文字支持
+;;  思路: 不炸开块，直接读取块定义里的 TEXT/MTEXT，用 INSERT 的
+;;  插入点/缩放/旋转/法向/基点 逐层组合成 3x4 仿射矩阵，把块内局部坐标
+;;  换算成世界坐标。嵌套块递归处理，MINSERT 阵列逐个展开。
+;;  不处理: 外部参照(XREF)内容、属性(ATTRIB)、动态块的可见性状态。
+;; ============================================================
+
+;; 3x4 矩阵: 三行，每行 (m0 m1 m2 平移)
+(defun wtf:m-ident ()
+  (list (list 1.0 0.0 0.0 0.0) (list 0.0 1.0 0.0 0.0) (list 0.0 0.0 1.0 0.0))
+)
+
+;; 矩阵相乘: 先应用 b 再应用 a
+(defun wtf:m-mul (a b / r i j row)
+  (setq r nil i 0)
+  (repeat 3
+    (setq row nil j 0)
+    (repeat 4
+      (setq row
+        (cons
+          (+ (* (nth 0 (nth i a)) (nth j (nth 0 b)))
+             (* (nth 1 (nth i a)) (nth j (nth 1 b)))
+             (* (nth 2 (nth i a)) (nth j (nth 2 b)))
+             (if (= j 3) (nth 3 (nth i a)) 0.0))
+          row))
+      (setq j (1+ j))
+    )
+    (setq r (cons (reverse row) r))
+    (setq i (1+ i))
+  )
+  (reverse r)
+)
+
+;; 矩阵作用于点
+(defun wtf:m-pt (m p / x y z)
+  (setq x (float (car p)))
+  (setq y (float (cadr p)))
+  (setq z (if (caddr p) (float (caddr p)) 0.0))
+  (mapcar
+    (function
+      (lambda (r)
+        (+ (* (nth 0 r) x) (* (nth 1 r) y) (* (nth 2 r) z) (nth 3 r))))
+    m)
+)
+
+(defun wtf:m-trans (v)
+  (list (list 1.0 0.0 0.0 (float (car v)))
+        (list 0.0 1.0 0.0 (float (cadr v)))
+        (list 0.0 0.0 1.0 (float (if (caddr v) (caddr v) 0.0))))
+)
+
+(defun wtf:m-scale (sx sy sz)
+  (list (list (float sx) 0.0 0.0 0.0)
+        (list 0.0 (float sy) 0.0 0.0)
+        (list 0.0 0.0 (float sz) 0.0))
+)
+
+(defun wtf:m-rotz (a / c s)
+  (setq c (cos a))
+  (setq s (sin a))
+  (list (list c (- s) 0.0 0.0) (list s c 0.0 0.0) (list 0.0 0.0 1.0 0.0))
+)
+
+;; OCS -> WCS 矩阵(任意轴算法)，n 为拉伸方向(组码210)
+(defun wtf:m-ocs (n / nx ny nz len ax ay al)
+  (setq nx (float (car n)) ny (float (cadr n)) nz (float (caddr n)))
+  (setq len (sqrt (+ (* nx nx) (* ny ny) (* nz nz))))
+  (if (< len 1e-9)
+    (wtf:m-ident)
+    (progn
+      (setq nx (/ nx len) ny (/ ny len) nz (/ nz len))
+      (if (and (< (abs nx) (/ 1.0 64.0)) (< (abs ny) (/ 1.0 64.0)))
+        (setq ax (list nz 0.0 (- nx)))
+        (setq ax (list (- ny) nx 0.0))
+      )
+      (setq al (sqrt (+ (* (car ax) (car ax)) (* (cadr ax) (cadr ax)) (* (caddr ax) (caddr ax)))))
+      (setq ax (list (/ (car ax) al) (/ (cadr ax) al) (/ (caddr ax) al)))
+      (setq ay (list (- (* ny (caddr ax)) (* nz (cadr ax)))
+                     (- (* nz (car ax)) (* nx (caddr ax)))
+                     (- (* nx (cadr ax)) (* ny (car ax)))))
+      (list (list (car ax) (car ay) nx 0.0)
+            (list (cadr ax) (cadr ay) ny 0.0)
+            (list (caddr ax) (caddr ay) nz 0.0))
+    )
+  )
+)
+
+;; 矩阵在Y方向的缩放系数(第2列的长度)，用于把块内文字高度换算成世界高度
+(defun wtf:m-yscale (m)
+  (sqrt (+ (* (nth 1 (nth 0 m)) (nth 1 (nth 0 m)))
+           (* (nth 1 (nth 1 m)) (nth 1 (nth 1 m)))
+           (* (nth 1 (nth 2 m)) (nth 1 (nth 2 m)))))
+)
+
+;; 把块内局部包围盒(minpt maxpt)经矩阵变换后取世界轴对齐包围盒，返回 (minpt maxpt)
+(defun wtf:bbox-transform (minpt maxpt mat / xs ys zs corners pt x y z res)
+  (setq xs (list (car minpt) (car maxpt)))
+  (setq ys (list (cadr minpt) (cadr maxpt)))
+  (setq zs (list (if (caddr minpt) (caddr minpt) 0.0) (if (caddr maxpt) (caddr maxpt) 0.0)))
+  (setq corners nil)
+  (foreach x xs
+    (foreach y ys
+      (foreach z zs
+        (setq corners (cons (wtf:m-pt mat (list x y z)) corners)))))
+  (list
+    (list (apply 'min (mapcar 'car corners))
+          (apply 'min (mapcar 'cadr corners))
+          (apply 'min (mapcar 'caddr corners)))
+    (list (apply 'max (mapcar 'car corners))
+          (apply 'max (mapcar 'cadr corners))
+          (apply 'max (mapcar 'caddr corners))))
+)
+
+;; 字符串按分隔符拆分
+(defun wtf:split-str (str sep / res pos)
+  (setq res nil)
+  (while (setq pos (vl-string-search sep str))
+    (setq res (cons (substr str 1 pos) res))
+    (setq str (substr str (+ pos (strlen sep) 1)))
+  )
+  (reverse (cons str res))
+)
+
+;; 字符串列表用分隔符连接
+(defun wtf:join-str (lst sep / s x)
+  (setq s (car lst))
+  (foreach x (cdr lst)
+    (setq s (strcat s sep x))
+  )
+  s
+)
+
+;; 结果项的稳定标识(句柄): 图面文字=文字句柄；块内文字=外层块句柄>...>文字句柄
+;; 同一块定义被多次插入时，文字句柄相同，必须加上外层INSERT句柄才能区分
+(defun wtf:item-handle (item / h path)
+  (setq h (cdr (assoc 5 (entget (nth 4 item)))))
+  (setq path (nth 6 item))
+  (if (and h path)
+    (strcat (wtf:join-str path ">") ">" h)
+    h
+  )
+)
+
+;; 读取块定义: 返回 (基点 文字列表 嵌套INSERT列表)，外部参照/不存在返回 nil
+;; 文字列表每项: (实体名 文字内容 块内局部插入点 句柄)
+;; 嵌套INSERT列表每项: 该INSERT的 entget 数据
+(defun wtf:block-def (name / key hit be bd flags e ed et texts subs nrm pt res)
+  (setq key (strcase name))
+  (setq hit (assoc key *wtf-block-def-cache*))
+  (if hit
+    (cdr hit)
+    (progn
+      (setq res nil)
+      (setq be (tblobjname "BLOCK" name))
+      (if be
+        (progn
+          (setq bd (entget be))
+          (setq flags (cdr (assoc 70 bd)))
+          (if (and bd (or (null flags) (= 0 (logand 4 flags))))
+            (progn
+              (setq texts nil subs nil)
+              (setq e (entnext be))
+              (while e
+                (setq ed (entget e))
+                (setq et (cdr (assoc 0 ed)))
+                (cond
+                  ((member et '("TEXT" "MTEXT"))
+                    (setq nrm (if (assoc 210 ed) (cdr (assoc 210 ed)) (list 0.0 0.0 1.0)))
+                    (setq pt (cdr (assoc 10 ed)))
+                    (if (= et "TEXT")
+                      (setq pt (trans pt nrm 0))
+                    )
+                    (setq texts
+                      (cons (list e (wtf:get-text-content e) pt (cdr (assoc 5 ed))) texts))
+                  )
+                  ((= et "INSERT")
+                    (setq subs (cons ed subs))
+                  )
+                )
+                (if (= et "ENDBLK")
+                  (setq e nil)
+                  (setq e (entnext e))
+                )
+              )
+              (setq res (list (cdr (assoc 10 bd)) (reverse texts) (reverse subs)))
+            )
+          )
+        )
+      )
+      ;; 失败的块也记入缓存(值为nil)，避免重复查找
+      (setq *wtf-block-def-cache* (cons (cons key res) *wtf-block-def-cache*))
+      res
+    )
+  )
+)
+
+;; 单个INSERT(含MINSERT第i列第j行)的矩阵: 块内坐标 -> 上一级坐标
+;; M = OCS(法向) * 平移(插入点) * 旋转 * 平移(阵列偏移) * 缩放 * 平移(-基点)
+(defun wtf:insert-matrix (ed base i j / ins sx sy sz rot nrm dx dy)
+  (setq ins (cdr (assoc 10 ed)))
+  (setq sx (if (assoc 41 ed) (cdr (assoc 41 ed)) 1.0))
+  (setq sy (if (assoc 42 ed) (cdr (assoc 42 ed)) 1.0))
+  (setq sz (if (assoc 43 ed) (cdr (assoc 43 ed)) 1.0))
+  (setq rot (if (assoc 50 ed) (cdr (assoc 50 ed)) 0.0))
+  (setq nrm (if (assoc 210 ed) (cdr (assoc 210 ed)) (list 0.0 0.0 1.0)))
+  (setq dx (if (assoc 44 ed) (cdr (assoc 44 ed)) 0.0))
+  (setq dy (if (assoc 45 ed) (cdr (assoc 45 ed)) 0.0))
+  (wtf:m-mul (wtf:m-ocs nrm)
+    (wtf:m-mul (wtf:m-trans ins)
+      (wtf:m-mul (wtf:m-rotz rot)
+        (wtf:m-mul (wtf:m-trans (list (* i dx) (* j dy) 0.0))
+          (wtf:m-mul (wtf:m-scale sx sy sz)
+            (wtf:m-trans (list (- (car base)) (- (cadr base)) (- (caddr base)))))))))
+)
+
+;; 遍历一个INSERT: 把其块定义内(含嵌套块)全部文字换算成世界坐标，追加到 *wtf-walk-out*
+;; ed=INSERT的entget数据; parent-mat=上一级到世界的矩阵; path=外层INSERT标识列表; depth=当前嵌套深度
+(defun wtf:walk-insert (ed parent-mat path depth / def base texts subs cols rows i j m tok newpath p tx sub)
+  (if (< depth *wtf-block-depth-max*)
+    (progn
+      (setq def (wtf:block-def (cdr (assoc 2 ed))))
+      (if def
+        (progn
+          (setq base (nth 0 def))
+          (setq texts (nth 1 def))
+          (setq subs (nth 2 def))
+          (setq cols (if (assoc 70 ed) (max 1 (cdr (assoc 70 ed))) 1))
+          (setq rows (if (assoc 71 ed) (max 1 (cdr (assoc 71 ed))) 1))
+          (setq i 0)
+          (while (< i cols)
+            (setq j 0)
+            (while (< j rows)
+              (setq m (wtf:m-mul parent-mat (wtf:insert-matrix ed base i j)))
+              (setq tok (cdr (assoc 5 ed)))
+              (if (or (> cols 1) (> rows 1))
+                (setq tok (strcat tok "@" (itoa i) "_" (itoa j)))
+              )
+              (setq newpath (append path (list tok)))
+              (foreach tx texts
+                (setq p (wtf:m-pt m (nth 2 tx)))
+                (setq *wtf-walk-out*
+                  (cons (list (nth 1 tx) (car p) (cadr p) (caddr p) (nth 0 tx) m newpath)
+                        *wtf-walk-out*))
+              )
+              (foreach sub subs
+                (wtf:walk-insert sub m newpath (1+ depth))
+              )
+              (setq j (1+ j))
+            )
+            (setq i (1+ i))
+          )
+        )
+      )
+    )
+  )
+)
+
+;; 遍历选择集中的全部INSERT，返回块内文字结果项列表
+(defun wtf:collect-insert-texts (ss / i ent ed)
+  (setq *wtf-walk-out* nil)
+  (if ss
+    (progn
+      (setq i 0)
+      (while (< i (sslength ss))
+        (setq ent (ssname ss i))
+        (setq ed (entget ent))
+        (wtf:walk-insert ed (wtf:m-ident) nil 0)
+        (setq i (1+ i))
+      )
+    )
+  )
+  (reverse *wtf-walk-out*)
+)
+
+;; 按句柄串还原块内文字结果项(句柄含 ">" 的才走这里)，失效返回 nil
+(defun wtf:find-nested-item (handle / toks th ins-toks ok def mat ed e h i j pos ij tok found p s tx)
+  (setq *wtf-block-def-cache* nil)
+  (setq toks (wtf:split-str handle ">"))
+  (setq th (last toks))
+  (setq ins-toks (reverse (cdr (reverse toks))))
+  (setq ok T def nil mat (wtf:m-ident) ed nil)
+  (foreach tok ins-toks
+    (if ok
+      (progn
+        (setq h tok i 0 j 0)
+        (if (setq pos (vl-string-search "@" tok))
+          (progn
+            (setq h (substr tok 1 pos))
+            (setq ij (wtf:split-str (substr tok (+ pos 2)) "_"))
+            (setq i (atoi (car ij)))
+            (setq j (atoi (cadr ij)))
+          )
+        )
+        (if (null def)
+          (progn
+            (setq e (handent h))
+            (setq ed (if e (entget e) nil))
+            (if (not (and ed (= (cdr (assoc 0 ed)) "INSERT")))
+              (setq ok nil)
+            )
+          )
+          (progn
+            (setq ed nil)
+            (foreach s (nth 2 def)
+              (if (and (null ed) (= (cdr (assoc 5 s)) h))
+                (setq ed s)
+              )
+            )
+            (if (null ed) (setq ok nil))
+          )
+        )
+        (if ok
+          (progn
+            (setq def (wtf:block-def (cdr (assoc 2 ed))))
+            (if def
+              (setq mat (wtf:m-mul mat (wtf:insert-matrix ed (nth 0 def) i j)))
+              (setq ok nil)
+            )
+          )
+        )
+      )
+    )
+  )
+  (setq found nil)
+  (if (and ok def)
+    (foreach tx (nth 1 def)
+      (if (and (null found) (= (nth 3 tx) th))
+        (progn
+          (setq p (wtf:m-pt mat (nth 2 tx)))
+          (setq found (list (nth 1 tx) (car p) (cadr p) (caddr p) (nth 0 tx) mat ins-toks))
+        )
+      )
+    )
+  )
+  found
+)
+
+;; ============================================================
 ;;  构建全图文字缓存
 ;;  遍历所有 TEXT/MTEXT，提取文字内容和插入点缓存到全局列表
 ;;  后续全图搜索直接从缓存匹配，无需重复 ssget
 ;; ============================================================
-(defun wtf:build-cache ( / ss i ent content ins-pt filter)
+(defun wtf:build-cache ( / ss i ent content ins-pt filter blk nblk)
   (setq *wtf-cache* nil)
   (setq filter (list '(-4 . "<OR") '(0 . "TEXT") '(0 . "MTEXT") '(-4 . "OR>")))
   (setq ss (ssget "_X" filter))
@@ -1112,8 +2033,19 @@
       )
     )
   )
+  ;; 块内文字: 遍历当前空间的全部INSERT，从块定义读取文字并换算成世界坐标
+  (setq nblk 0)
+  (if *wtf-search-blocks*
+    (progn
+      (setq *wtf-block-def-cache* nil)
+      (setq blk (wtf:collect-insert-texts (ssget "_X" (list (cons 0 "INSERT")))))
+      (setq *wtf-cache* (append *wtf-cache* blk))
+      (setq nblk (length blk))
+    )
+  )
   (setq *wtf-cache-valid* T)
-  (princ (strcat "\n[WTF] 缓存已构建，共 " (itoa (length *wtf-cache*)) " 条文字记录"))
+  (princ (strcat "\n[WTF] 缓存已构建，共 " (itoa (length *wtf-cache*)) " 条文字记录"
+                 (if (> nblk 0) (strcat "(其中块内 " (itoa nblk) " 条)") "")))
   *wtf-cache*
 )
 
@@ -1136,9 +2068,11 @@
 ;; scope: 'all 全图查找(使用缓存) / 'window 框选范围查找
 ;; search-text: 搜索关键词，为空时列出所有文字
 (defun wtf:do-search (search-text scope / ss i ent content ins-pt pt1 pt2 filter
-                               cache-list use-cache)
+                               cache-list use-cache ss-ins blk-items wp1 wp2 tag)
   (setq *wtf-results* nil)
   (setq use-cache nil)
+  ;; 选定本次查找使用的范围(寻找第二个位置时可用独立的第二位置范围)
+  (setq *wtf-scope-active* (wtf:select-range search-text))
 
   (cond
     ((= scope 'all)
@@ -1157,7 +2091,27 @@
         (progn
           (setq pt2 (getcorner pt1 "\n选择查找范围第二点: "))
           (if pt2
-            (setq ss (ssget "_W" pt1 pt2 filter))
+            (progn
+              (setq ss (ssget "_W" pt1 pt2 filter))
+              ;; 块内文字: 用交叉选择取与框相交的块，再按文字世界坐标是否在框内过滤
+              (if *wtf-search-blocks*
+                (progn
+                  (setq *wtf-block-def-cache* nil)
+                  (setq ss-ins (ssget "_C" pt1 pt2 (list (cons 0 "INSERT"))))
+                  (setq wp1 (trans pt1 1 0))
+                  (setq wp2 (trans pt2 1 0))
+                  (setq blk-items
+                    (vl-remove-if-not
+                      (function
+                        (lambda (it)
+                          (and (>= (nth 1 it) (min (car wp1) (car wp2)))
+                               (<= (nth 1 it) (max (car wp1) (car wp2)))
+                               (>= (nth 2 it) (min (cadr wp1) (cadr wp2)))
+                               (<= (nth 2 it) (max (cadr wp1) (cadr wp2))))))
+                      (wtf:collect-insert-texts ss-ins)))
+                )
+              )
+            )
           )
         )
       )
@@ -1169,8 +2123,9 @@
     (progn
       (foreach item cache-list
         (setq content (nth 0 item))
-        (if (wtf:text-match search-text content)
-          (setq *wtf-results* (append *wtf-results* (list item)))
+        (if (and (wtf:text-match search-text content)
+                 (setq tag (wtf:scope-tag (nth 1 item) (nth 2 item))))
+          (setq *wtf-results* (append *wtf-results* (list (wtf:tag-item item tag))))
         )
       )
       (princ (strcat "\n[WTF] 从缓存匹配，找到 " (itoa (length *wtf-results*)) " 个结果"))
@@ -1183,16 +2138,26 @@
           (while (< i (sslength ss))
             (setq ent (ssname ss i))
             (setq content (wtf:get-text-content ent))
-            (if (wtf:text-match search-text content)
+            (setq ins-pt (cdr (assoc 10 (entget ent))))
+            (if (and (wtf:text-match search-text content)
+                     (setq tag (wtf:scope-tag (car ins-pt) (cadr ins-pt))))
               (progn
-                (setq ins-pt (cdr (assoc 10 (entget ent))))
                 (setq *wtf-results*
                   (append *wtf-results*
-                    (list (list content (car ins-pt) (cadr ins-pt) (caddr ins-pt) ent))))
+                    (list (wtf:tag-item
+                            (list content (car ins-pt) (cadr ins-pt) (caddr ins-pt) ent)
+                            tag))))
               )
             )
             (setq i (1+ i))
           )
+        )
+      )
+      ;; 框内的块内文字
+      (foreach item blk-items
+        (if (and (wtf:text-match search-text (nth 0 item))
+                 (setq tag (wtf:scope-tag (nth 1 item) (nth 2 item))))
+          (setq *wtf-results* (append *wtf-results* (list (wtf:tag-item item tag))))
         )
       )
       (princ (strcat "\n[WTF] 找到 " (itoa (length *wtf-results*)) " 个结果"))
@@ -1278,7 +2243,7 @@
 ;; 在文字前后上下各画一个与文字同字号(直径=文字高度)的实心圆提示
 ;; 前(左)后(右)上下各一：前/上红，后/下绿；定位显示期间颜色循环互换
 ;; DONUT 可能生成多个实体，故收集本次全部新建实体存入全局列表，返回时统一删除
-(defun wtf:draw-indicator (ent height / obj result minpt maxpt radius cx cy cxmid cy1 cy2 before e lst px py dx dy ed)
+(defun wtf:draw-indicator (ent height mat / obj result minpt maxpt radius cx cy cxmid cy1 cy2 before e lst px py dx dy ed bb)
   (wtf:erase-indicator)
   (setq before (entlast))
   (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list ent)))
@@ -1292,6 +2257,14 @@
           (if (vl-catch-all-error-p minpt) (setq minpt nil))
           (setq maxpt (vl-catch-all-apply 'vlax-safearray->list (list maxpt)))
           (if (vl-catch-all-error-p maxpt) (setq maxpt nil))
+          ;; 块内文字: 包围盒换算成世界坐标
+          (if (and minpt maxpt mat)
+            (progn
+              (setq bb (wtf:bbox-transform minpt maxpt mat))
+              (setq minpt (car bb))
+              (setq maxpt (cadr bb))
+            )
+          )
           (if (and minpt maxpt)
             (progn
               (setq radius (/ (float height) 2.0))
@@ -1493,9 +2466,26 @@
   (princ)
 )
 
+;; 看全部入口: 双关联时按阶段取候选(先在范围1找第1个目标，再在范围2找第2个目标)，
+;; 看全部期间 *wtf-results* 为当前阶段候选，结束后恢复完整结果(列表仍按范围分组显示)
+(defun wtf:view-all-results (keyword / pool pc ret)
+  (setq pool *wtf-results*)
+  (setq *wtf-view-pool* pool)
+  (if (and (= *wtf-dual-enabled* "1") keyword (/= keyword ""))
+    (progn
+      (setq pc (wtf:phase-candidates keyword pool))
+      (setq *wtf-results* (cadr pc))
+    )
+  )
+  (setq ret (wtf:view-all-core keyword))
+  (setq *wtf-results* pool)
+  (setq *wtf-view-pool* nil)
+  ret
+)
+
 ;; 看全部功能: 缩放笼罩所有结果，空格逐个展示，右键确定选择/返回
 ;; keyword: 当前关键词(双关联开启时用于按Y关联目标，可传nil)
-(defun wtf:view-all-results (keyword / item flash-t input done char
+(defun wtf:view-all-core (keyword / pc item flash-t input done char
                                  idx cnt dual-mode d-rec d-cnt)
   ;; 清除之前的实心圆
   (wtf:erase-view-all)
@@ -1559,7 +2549,7 @@
                     (progn
                       (setq item (nth *wtf-view-all-idx* *wtf-results*))
                       (setq d-rec (wtf:dual-add keyword
-                        (cdr (assoc 5 (entget (nth 4 item))))))
+                        (wtf:item-handle item)))
                       (if d-rec
                         (progn
                           (wtf:save-data)
@@ -1567,6 +2557,28 @@
                           (setq d-cnt (if (nth 1 d-rec) 2 1))
                           (princ (strcat "\n[WTF] 已将当前目标关联到【" keyword
                                          "】(共 " (itoa d-cnt) "/2 个)"))
+                          ;; 第一个目标刚确定，进入第二个位置的关联:
+                          ;; 从完整结果中取范围2(双范围模式)且排除第1个目标的候选，回到第1个
+                          (if (= d-cnt 1)
+                            (progn
+                              (setq pc (wtf:phase-candidates keyword *wtf-view-pool*))
+                              (if (= (car pc) 2)
+                                (progn
+                                  (setq *wtf-results* (cadr pc))
+                                  (setq cnt (length *wtf-results*))
+                                  (setq *wtf-view-all-idx* 0)
+                                  (if (> cnt 0)
+                                    (progn
+                                      (princ (strcat "\n[WTF] 已进入第二个位置，共 "
+                                                     (itoa cnt) " 个候选结果"))
+                                      (wtf:zoom-to-text (nth 0 *wtf-results*) 1 cnt)
+                                    )
+                                    (princ "\n[WTF] 没有可作为第二个位置的结果，请检查第二位置范围")
+                                  )
+                                )
+                              )
+                            )
+                          )
                         )
                       )
                     )
@@ -1680,11 +2692,37 @@
   )
 )
 
+;; 文字书写方向在世界坐标中的 (sin cos)，用于判断文字是水平还是竖直
+(defun wtf:text-dir-sincos (ent mat / ed d r dx dy wx wy len)
+  (setq ed (entget ent))
+  (if (= (cdr (assoc 0 ed)) "MTEXT")
+    (progn
+      (setq d (cdr (assoc 11 ed)))
+      (setq dx (if d (car d) 1.0))
+      (setq dy (if d (cadr d) 0.0))
+    )
+    (progn
+      (setq r (if (assoc 50 ed) (cdr (assoc 50 ed)) 0.0))
+      (setq dx (cos r))
+      (setq dy (sin r))
+    )
+  )
+  (setq wx (+ (* (nth 0 (nth 0 mat)) dx) (* (nth 1 (nth 0 mat)) dy)))
+  (setq wy (+ (* (nth 0 (nth 1 mat)) dx) (* (nth 1 (nth 1 mat)) dy)))
+  (setq len (sqrt (+ (* wx wx) (* wy wy))))
+  (if (> len 1e-9)
+    (list (/ wy len) (/ wx len))
+    (list 0.0 1.0)
+  )
+)
+
 ;; ============================================================
 ;;  缩放定位到文字位置（约1/30屏）
 ;; ============================================================
-(defun wtf:zoom-to-text (item seq-num total / ent obj result minpt maxpt height center target-size bb-width bb-height seq-text-hgt seq-text-pos)
+(defun wtf:zoom-to-text (item seq-num total / ent obj result minpt maxpt height center target-size bb-width bb-height seq-text-hgt seq-text-pos mat bb vs scr half-h half-w sc)
   (setq ent (nth 4 item))
+  ;; 块内文字: 实体在块定义内，包围盒/高度是块内局部值，需用矩阵换算成世界值
+  (setq mat (nth 5 item))
 
   (setq center nil)
   (setq height nil)
@@ -1703,6 +2741,13 @@
           (if (vl-catch-all-error-p minpt) (setq minpt nil))
           (setq maxpt (vl-catch-all-apply 'vlax-safearray->list (list maxpt)))
           (if (vl-catch-all-error-p maxpt) (setq maxpt nil))
+          (if (and minpt maxpt mat)
+            (progn
+              (setq bb (wtf:bbox-transform minpt maxpt mat))
+              (setq minpt (car bb))
+              (setq maxpt (cadr bb))
+            )
+          )
           (if (and minpt maxpt)
             (progn
               (setq center (list (/ (+ (car minpt) (car maxpt)) 2.0)
@@ -1724,15 +2769,31 @@
   )
   ;; 优先使用文字高度组码40(不受旋转影响,水平/垂直文字均正确)
   (setq height (cdr (assoc 40 (entget ent))))
+  (if (and height mat)
+    (setq height (* height (wtf:m-yscale mat)))
+  )
+  ;; 块内文字: 组码40(名义字高)常与显示高度不符(MTEXT格式码/动态块/注释性等)，
+  ;; 水平文字取世界包围盒高度，竖直文字取包围盒宽度，其他角度仍用组码40
+  (if (and mat bb-width bb-height)
+    (progn
+      (setq sc (wtf:text-dir-sincos ent mat))
+      (cond
+        ((< (abs (car sc)) 0.1)
+          (if (> bb-height 1e-9) (setq height bb-height)))
+        ((< (abs (cadr sc)) 0.1)
+          (if (> bb-width 1e-9) (setq height bb-width)))
+      )
+    )
+  )
   ;; 回退: 边界框宽高较小值(近似字符高度)
-  (if (or (null height) (<= height 0.01))
+  (if (or (null height) (<= height 1e-9))
     (if (and bb-width bb-height)
       (setq height (min bb-width bb-height))
       (setq height nil)
     )
   )
   ;; 最终回退
-  (if (or (null height) (<= height 0.01))
+  (if (or (null height) (<= height 1e-9))
     (setq height 10.0)
   )
 
@@ -1740,8 +2801,31 @@
   (setq target-size (* height (float *wtf-zoom-denominator*)))
 
   (command "_.ZOOM" "_C" "_non" center target-size)
+  ;; 块内文字: 输出诊断信息；若实际视图高度与目标偏差超过5%，改用窗口缩放重试
+  (if mat
+    (progn
+      (setq vs (getvar "VIEWSIZE"))
+      (princ (strcat "\n[WTF] 块内定位: 文字世界高度=" (rtos height 2 4)
+                     " 缩放系数=" (rtos (wtf:m-yscale mat) 2 4)
+                     " 目标视图高度=" (rtos target-size 2 2)
+                     " 实际视图高度=" (rtos vs 2 2)
+                     " 比例=1/" (itoa *wtf-zoom-denominator*)))
+      (if (> (abs (- vs target-size)) (* 0.05 target-size))
+        (progn
+          (setq scr (getvar "SCREENSIZE"))
+          (setq half-h (/ target-size 2.0))
+          (setq half-w (* half-h (/ (car scr) (cadr scr))))
+          (command "_.ZOOM" "_W"
+                   "_non" (list (- (car center) half-w) (- (cadr center) half-h) 0.0)
+                   "_non" (list (+ (car center) half-w) (+ (cadr center) half-h) 0.0))
+          (princ (strcat "\n[WTF] 视图高度与目标不符，已改用窗口缩放重试，现为 "
+                         (rtos (getvar "VIEWSIZE") 2 2)))
+        )
+      )
+    )
+  )
   ;; 定位后在文字前面画实心圆提示，返回时删除
-  (wtf:draw-indicator ent height)
+  (wtf:draw-indicator ent height mat)
 
   ;; 如果有序号参数，在定位圆顶部区域显示序号文字
   (if (and seq-num (>= seq-num 1))
@@ -1779,6 +2863,107 @@
 )
 
 ;; ============================================================
+;;  跨备份复用标记: 按"行号"取其他备份中同一行关键词已做好的标记
+;;  当前关键词在当前关键词列表中的行号 = row；其他备份取其关键词列表同一行(row)的关键词，
+;;  若该行关键词已定义标记，则其标记可借用(关键词文字不要求相同)
+;;  返回 ((备份显示名 标记名...) ...)，仅含同一行已有标记的其他备份
+;;  备份项: (名称 关键词列表 标记定义 标记启用 关键词标记 ...)，标记序号对应该备份自己的标记定义
+;; ============================================================
+(defun wtf:keyword-row (keyword)
+  (vl-position keyword *wtf-keyword-list*)
+)
+
+(defun wtf:other-backup-marks (keyword / res item pair names defs i nm row kw2)
+  (setq res nil)
+  (setq row (wtf:keyword-row keyword))
+  (if row
+    (foreach item *wtf-backups*
+      (if (/= (car item) *wtf-current-backup*)
+        (progn
+          (setq kw2 (nth row (nth 1 item)))
+          (setq pair (if kw2 (assoc kw2 (nth 4 item)) nil))
+          (setq defs (nth 2 item))
+          (setq names nil)
+          (if pair
+            (foreach i (cdr pair)
+              (setq nm (nth (1- i) defs))
+              (if nm (setq names (append names (list nm))))
+            )
+          )
+          (if names
+            (setq res (append res (list (cons (wtf:backup-display (car item)) names))))
+          )
+        )
+      )
+    )
+  )
+  res
+)
+
+;; 切换键方向: W=上一个(-1)，S=下一个(1)，方向键键码兼容；返回 nil 表示不是切换键
+;; W/S 同时是标记快捷键(第32/28个标记)，仅当该序号的标记不存在时才作切换键，避免占用已有标记
+(defun wtf:nav-dir (char)
+  (cond
+    ((member char '(5 328)) -1)
+    ((member char '(6 336)) 1)
+    ((and (member char '(87 119)) (> 32 (length *wtf-mark-defs*))) -1)
+    ((and (member char '(83 115)) (> 28 (length *wtf-mark-defs*))) 1)
+    (t nil)
+  )
+)
+
+;; 切换并显示备选: dir=1 下一个(下键)，dir=-1 上一个(上键)，返回新的选中序号
+(defun wtf:cycle-cand (cands sel dir / n miss nm)
+  (setq n (length cands))
+  (setq sel (if (< sel 0)
+              (if (> dir 0) 0 (1- n))
+              (rem (+ sel dir n) n)))
+  (setq miss nil)
+  (foreach nm (cdr (nth sel cands))
+    (if (not (member nm *wtf-mark-defs*)) (setq miss (append miss (list nm))))
+  )
+  (princ (strcat "\n[WTF] 备份【" (car (nth sel cands)) "】(" (itoa (1+ sel)) "/" (itoa n)
+                 ") 的标记: " (wtf:join-strings (cdr (nth sel cands)) ",")
+                 (if miss (strcat "  (当前缺少的标记定义将自动新增: " (wtf:join-strings miss ",") ")") "")
+                 "  →空格/右键返回时应用"))
+  sel
+)
+
+;; 按标记名称应用到关键词: 当前标记定义里没有的名称自动追加(最多35个)，已有的直接复用
+(defun wtf:apply-mark-names (keyword names / pos idx-list added skipped nm)
+  (foreach nm names
+    (setq pos (vl-position nm *wtf-mark-defs*))
+    (if (null pos)
+      (if (< (length *wtf-mark-defs*) 35)
+        (progn
+          (setq *wtf-mark-defs* (append *wtf-mark-defs* (list nm)))
+          (setq pos (1- (length *wtf-mark-defs*)))
+          (setq added (append added (list nm)))
+        )
+        (setq skipped (append skipped (list nm)))
+      )
+    )
+    (if (and pos (not (member (1+ pos) idx-list)))
+      (setq idx-list (append idx-list (list (1+ pos))))
+    )
+  )
+  (if idx-list
+    (progn
+      (wtf:set-keyword-marks keyword idx-list)
+      (princ (strcat "\n[WTF] 【" keyword "】已复用其他备份的标记: " (wtf:mark-names idx-list)))
+      (if added (princ (strcat "\n[WTF] 已新增标记定义: " (wtf:join-strings added ","))))
+      (if skipped (princ (strcat "\n[WTF] 标记定义已达35个上限，未能新增: " (wtf:join-strings skipped ","))))
+      (wtf:save-data)
+      ;; 标记定义变化需写入当前备份，否则切换备份后定义会丢失
+      (if (and *wtf-current-backup* (assoc *wtf-current-backup* *wtf-backups*))
+        (wtf:backup-current)
+        (wtf:sync-backup-marks)
+      )
+    )
+  )
+)
+
+;; ============================================================
 ;;  等待用户按键：空格/鼠标右键返回，ESC退出
 ;;  启用标记时: 数字键累积输入，空格/鼠标右键/ESC时应用标记(整体替换，0=清除)
 ;;  dual-items: 双关联目标item列表(最多2个)，nil表示非双关联模式
@@ -1787,7 +2972,8 @@
 ;;  返回 'back 或 'exit
 ;; ============================================================
 (defun wtf:wait-for-key (keyword dual-items cur-idx / input done char result
-                             mark-active digits opts idx cur flash-t d-len d-item)
+                             mark-active digits opts idx cur flash-t d-len d-item
+                             cands sel pending-names)
   (setq done nil)
   (setq result nil)
   (setq digits "")
@@ -1796,6 +2982,11 @@
                          *wtf-mark-defs*
                          keyword
                          (/= keyword "")))
+
+  ;; 其他备份中同一行关键词已做好的标记(W/S键切换借用)
+  (setq cands (if mark-active (wtf:other-backup-marks keyword) nil))
+  (setq sel -1)
+  (setq pending-names nil)
 
   (princ "\n[WTF] 已定位到文字")
   (if (> d-len 1)
@@ -1817,6 +3008,10 @@
       (if cur
         (princ (strcat "\n[WTF] 当前标记: " (wtf:mark-names cur)))
       )
+      (if cands
+        (princ (strcat "\n[WTF] 其他 " (itoa (length cands))
+                       " 个备份中同一行的关键词已有标记，按【W】上一个、【S】下一个切换并借用其标记"))
+      )
     )
   )
 
@@ -1829,14 +3024,15 @@
         (wtf:swap-indicator-colors)
       )
     )
-    ;; grread T 跟踪模式：检测输入
-    (setq input (vl-catch-all-apply 'grread (list T)))
+    ;; grread T 跟踪模式：检测输入(15=返回按键含方向键/功能键, 并不显示ESC中断信息)
+    (setq input (vl-catch-all-apply 'grread (list T 15 0)))
     (if (vl-catch-all-error-p input)
       ;; ESC 可能触发错误，视为退出
       (progn
         (setq result 'exit)
         (setq done T)
       )
+      (progn
       (cond
         ;; 鼠标右键点击: 等同空格，返回列表
         ((= (car input) 25)
@@ -1878,12 +3074,28 @@
                     (setq result 'exit)
                     (setq done T)
                   )
+                  ;; 上下方向键(兼容两种键码): 切换其他备份中同一行关键词的标记
+                  ((and cands (equal (wtf:nav-dir char) -1))
+                    (setq sel (wtf:cycle-cand cands sel -1))
+                    (setq pending-names (cdr (nth sel cands)))
+                    (setq digits "")
+                  )
+                  ((and cands (equal (wtf:nav-dir char) 1))
+                    (setq sel (wtf:cycle-cand cands sel 1))
+                    (setq pending-names (cdr (nth sel cands)))
+                    (setq digits "")
+                  )
+                  ;; 没有可切换的备选时给出提示(而不是静默忽略)
+                  ((and (not cands) (wtf:nav-dir char))
+                    (princ "\n[WTF] 其他备份中同一行的关键词没有定义标记，无可切换项")
+                  )
                   ;; 数字键0-9、字母键A-Z: 启用标记时累积输入(统一转大写)
                   ((and mark-active
                         (or (and (>= char 48) (<= char 57))
                             (and (>= char 65) (<= char 90))
                             (and (>= char 97) (<= char 122))))
                     (setq digits (strcat digits (strcase (chr char))))
+                    (setq pending-names nil)
                     (princ (strcat "\n[WTF] 已输入: " digits))
                   )
                 )
@@ -1922,6 +3134,7 @@
                         (or (and (>= char "0") (<= char "9"))
                             (and (>= (strcase char) "A") (<= (strcase char) "Z"))))
                     (setq digits (strcat digits (strcase char)))
+                    (setq pending-names nil)
                     (princ (strcat "\n[WTF] 已输入: " digits))
                   )
                 )
@@ -1930,11 +3143,17 @@
           )
         )
       )
+      )
     )
   )
   ;; 退出等待前应用标记输入(未输入则保持原标记)
-  (if (and mark-active (/= digits ""))
-    (wtf:apply-mark-input keyword digits)
+  (cond
+    ((and mark-active (/= digits ""))
+      (wtf:apply-mark-input keyword digits)
+    )
+    ((and mark-active pending-names)
+      (wtf:apply-mark-names keyword pending-names)
+    )
   )
   ;; 返回前删除定位提示圆
   (wtf:erase-indicator)
@@ -1980,7 +3199,7 @@
     (progn
       (wtf:zoom-to-text item nil nil)
       ;; 记录当前关键词的最后选择(保存实体句柄)
-      (wtf:save-selection keyword (nth 4 item))
+      (wtf:save-selection keyword item)
       ;; 保存数据到图纸
       (wtf:save-data)
       ;; 等待按键(启用标记时可输入数字打标记)
@@ -1994,7 +3213,7 @@
 ;; 双关联定位: 关键词有双关联记录时定位+空格切换/右键返回，记住最后停留目标
 ;; auto-view-all: 无记录时是否自动进入看全部模式(该模式支持左键定义双关联目标)
 ;; 返回 'exit / 'back / nil(无记录且未进入看全部，由调用方退化为单关联)
-(defun wtf:dual-locate (keyword auto-view-all / rec d1 d2 d-items start-idx item key-result)
+(defun wtf:dual-locate (keyword auto-view-all / rec d1 d2 d-items start-idx item key-result pc)
   (setq rec (wtf:get-dual-selection keyword))
   (setq d-items nil)
   (if rec
@@ -2007,7 +3226,19 @@
     )
   )
   (cond
+    ;; 只关联了第1个目标、还缺第2个: 引导去找第二个位置
+    ;; 当前结果已按第二位置范围取得，排除第1个目标本身后进入看全部(左键关联)
+    ((and auto-view-all (= *wtf-dual-enabled* "1") d1 (null d2)
+          (setq pc (wtf:phase-candidates keyword *wtf-results*))
+          (cadr pc))
+      (princ "\n[WTF] 该关键词已关联第1个目标，请在结果中寻找第2个目标")
+      (wtf:view-all-results keyword)
+      'back
+    )
     (d-items
+      (if (and auto-view-all (= *wtf-dual-enabled* "1") d1 (null d2))
+        (princ "\n[WTF] 该关键词只关联了第1个目标，且当前匹配范围内没有其他结果可作为第2个目标")
+      )
       ;; 有有效目标: 从最后停留的目标开始(无记录或仅1个目标时从目标1开始)
       (setq start-idx
         (if (and (= (nth 2 rec) 2) d2) 1 0)
@@ -2361,67 +3592,314 @@
   )
 )
 
-(defun wtf:stat-show (idx / mks qty line)
+;; 统计数据来源: 返回 ((备份显示名 是否当前备份 关键词列表 标记定义 关键词标记 数量映射) ...)
+;; 当前备份使用内存中的最新数据，其他备份使用备份项保存的数据；当前数据尚无备份时作为"当前数据"列在最前
+(defun wtf:stat-sources ( / res item cur-in)
+  (setq res nil)
+  (setq cur-in nil)
+  (foreach item *wtf-backups*
+    (if (equal (car item) *wtf-current-backup*)
+      (progn
+        (setq cur-in T)
+        (setq res (append res
+          (list (list (wtf:backup-display (car item)) T
+                      *wtf-keyword-list* *wtf-mark-defs*
+                      *wtf-keyword-marks* *wtf-keyword-qty*)))))
+      (setq res (append res
+        (list (list (wtf:backup-display (car item)) nil
+                    (nth 1 item) (nth 2 item) (nth 4 item) (nth 5 item)))))
+    )
+  )
+  (if (not cur-in)
+    (setq res (cons (list "当前数据" T
+                          *wtf-keyword-list* *wtf-mark-defs*
+                          *wtf-keyword-marks* *wtf-keyword-qty*)
+                    res))
+  )
+  res
+)
+
+;; 取某备份中含指定名称标记的关键词: 返回 ((关键词 . 数量) ...)
+;; 各备份的标记定义顺序可能不同，按标记名称对应到该备份自己的标记序号
+(defun wtf:stat-group (src name / pos idx marks ents kw)
+  (setq ents nil)
+  (setq pos (vl-position name (nth 3 src)))
+  (if pos
+    (progn
+      (setq idx (1+ pos))
+      (foreach kw (nth 2 src)
+        (setq marks (cdr (assoc kw (nth 4 src))))
+        (if (member idx marks)
+          (setq ents (append ents (list (cons kw (cdr (assoc kw (nth 5 src)))))))
+        )
+      )
+    )
+  )
+  ents
+)
+
+;; 汇总数值格式: 整数去小数点，非整数保留两位
+(defun wtf:stat-fmt-total (total)
+  (if (equal total (float (fix total)) 1e-6)
+    (itoa (fix total))
+    (rtos total 2 2)
+  )
+)
+
+;; 显示含指定标记的关键词。统计范围为全部备份时，按备份名称分组显示(每组一个标题行)
+;; *wtf-stat-current* 与列表行一一对应: 当前备份的关键词行为关键词(可定位)，标题行/其他备份的行为 nil
+(defun wtf:stat-show (idx / name src ents total ngrp line g e)
   (setq *wtf-stat-last-idx* idx)
+  (setq name (nth (1- idx) *wtf-mark-defs*))
+  (setq *wtf-stat-groups* nil)
   (setq *wtf-stat-current* nil)
-  (foreach kw *wtf-keyword-list*
-    (setq mks (wtf:get-keyword-marks kw))
-    (if (member idx mks)
-      (setq *wtf-stat-current* (append *wtf-stat-current* (list kw)))
+  (setq total 0)
+  (setq ngrp 0)
+  (foreach src (wtf:stat-sources)
+    (if (or *wtf-stat-all* (cadr src))
+      (progn
+        (setq ents (wtf:stat-group src name))
+        (if ents
+          (progn
+            (setq *wtf-stat-groups* (append *wtf-stat-groups* (list (list (car src) ents))))
+            (setq total (+ total (length ents)))
+            (setq ngrp (1+ ngrp))
+            (if *wtf-stat-all*
+              (setq *wtf-stat-current* (append *wtf-stat-current* (list nil)))
+            )
+            (foreach e ents
+              (setq *wtf-stat-current*
+                (append *wtf-stat-current* (list (if (cadr src) (car e) nil))))
+            )
+          )
+        )
+      )
     )
   )
   (start_list "stat_list")
-  (foreach kw *wtf-stat-current*
-    (setq line kw)
-    ;; 附加显示数量(由数量定义功能写入)
-    (setq qty (wtf:get-keyword-qty kw))
-    (if qty (setq line (strcat line "  |  " qty)))
-    (add_list line)
+  (foreach g *wtf-stat-groups*
+    (if *wtf-stat-all*
+      (add_list (strcat "【" (car g) "】 " (itoa (length (cadr g))) " 个关键词"))
+    )
+    (foreach e (cadr g)
+      (setq line (if *wtf-stat-all* (strcat "    " (car e)) (car e)))
+      ;; 附加显示数量(由数量定义功能写入)
+      (if (cdr e) (setq line (strcat line "  |  " (cdr e))))
+      (add_list line)
+    )
   )
   (end_list)
   (set_tile "stat_status"
-    (strcat "【" (nth (1- idx) *wtf-mark-defs*) "】共 "
-            (itoa (length *wtf-stat-current*)) " 个关键词"))
+    (if *wtf-stat-all*
+      (strcat "【" name "】全部备份共 " (itoa total) " 个关键词，涉及 "
+              (itoa ngrp) " 个备份")
+      (strcat "【" name "】共 " (itoa total) " 个关键词")
+    )
+  )
 )
 
 ;; ============================================================
-;;  标记统计: 复制当前显示的关键词到剪贴板(每行一个，含数量)
-;;  首行自动添加表头(编号/数量)，末尾附加汇总统计行(数量按数值累加)
+;;  标记统计: 生成某个标记的复制内容块
+;;  返回 (行列表 关键词数 数量合计 备份数)，该标记在当前统计范围内没有关键词时返回 nil
+;;  块的第一行显示标记名称(位于"编号"列正上方):
+;;  当前备份: 表头为"备份名编号 / 备份名数量"，每行 关键词+数量，末尾汇总统计行
+;;  全部备份: 三列格式(分区 / 编号 / 数量)，每个备份的第一行第1列写备份名，
+;;    各备份依次连续排列，不空行，末尾只有一行总的汇总统计(数量按数值累加)
 ;; ============================================================
-(defun wtf:stat-copy ( / lines qty val total txt total-str)
-  (if *wtf-stat-current*
-    (progn
-      ;; 首行表头；后续每行: 关键词 + 制表符 + 数量(未定义则只有关键词)，同时累加汇总
-      (setq lines (list "编号\t数量"))
-      (setq total 0.0)
-      (foreach kw *wtf-stat-current*
-        (setq qty (wtf:get-keyword-qty kw))
-        (if qty
-          (progn
-            (setq lines (append lines (list (strcat kw "\t" qty))))
-            (setq val (distof qty))
-            (if val (setq total (+ total val)))
+(defun wtf:stat-block (idx / name groups src ents lines grand nkw first g e bk qty val total-str)
+  (setq name (nth (1- idx) *wtf-mark-defs*))
+  (setq groups nil)
+  (if (and name (/= name ""))
+    (foreach src (wtf:stat-sources)
+      (if (or *wtf-stat-all* (cadr src))
+        (progn
+          (setq ents (wtf:stat-group src name))
+          (if ents
+            (setq groups (append groups (list (list (car src) ents))))
           )
-          (setq lines (append lines (list kw)))
         )
       )
-      ;; 汇总行: 整数去小数点，非整数保留两位
-      (setq total-str
-        (if (equal total (float (fix total)) 1e-6)
-          (itoa (fix total))
-          (rtos total 2 2)
+    )
+  )
+  (if groups
+    (progn
+      (setq grand 0.0)
+      (setq nkw 0)
+      (if *wtf-stat-all*
+        (progn
+          ;; 全部备份: 三列格式
+          (setq lines (list (strcat "\t" name) "分区\t编号\t数量"))
+          (foreach g groups
+            (setq first T)
+            (foreach e (cadr g)
+              (setq qty (cdr e))
+              (setq lines
+                (append lines
+                  (list (strcat (if first (car g) "") "\t" (car e) (if qty (strcat "\t" qty) "")))))
+              (setq first nil)
+              (setq nkw (1+ nkw))
+              (if qty
+                (progn
+                  (setq val (distof qty))
+                  (if val (setq grand (+ grand val)))
+                )
+              )
+            )
+          )
+          (setq total-str (wtf:stat-fmt-total grand))
+          (setq lines (append lines (list (strcat "\t汇总统计\t" total-str))))
+        )
+        (progn
+          ;; 当前备份: 表头带备份名
+          (setq g (car groups))
+          (setq bk (car g))
+          (setq lines (list name (strcat bk "编号\t" bk "数量")))
+          (foreach e (cadr g)
+            (setq qty (cdr e))
+            (if qty
+              (progn
+                (setq lines (append lines (list (strcat (car e) "\t" qty))))
+                (setq val (distof qty))
+                (if val (setq grand (+ grand val)))
+              )
+              (setq lines (append lines (list (car e))))
+            )
+            (setq nkw (1+ nkw))
+          )
+          (setq total-str (wtf:stat-fmt-total grand))
+          (setq lines (append lines (list (strcat "汇总统计\t" total-str))))
         )
       )
-      (setq lines (append lines (list (strcat "汇总统计\t" total-str))))
-      (setq txt (wtf:join-strings lines "\r\n"))
+      (list lines nkw grand (length groups))
+    )
+    nil
+  )
+)
+
+;; ============================================================
+;;  标记统计: 仅复制当前显示标记的统计结果到剪贴板
+;;  切换标记按钮显示后自动调用，只复制当前显示的这一个标记(块格式见 wtf:stat-block)；
+;;  "复制"按钮调用的是 wtf:stat-copy，复制全部标记
+;; ============================================================
+(defun wtf:stat-copy-current ( / blk txt)
+  (setq blk (if *wtf-stat-last-idx* (wtf:stat-block *wtf-stat-last-idx*) nil))
+  (if blk
+    (progn
+      (setq txt (wtf:join-strings (car blk) "\r\n"))
       (if (wtf:set-clipboard txt)
         (set_tile "stat_status"
-          (strcat "已复制 " (itoa (length *wtf-stat-current*))
-                  " 个关键词(含表头和数量)，汇总 " total-str " 台"))
+          (strcat "已复制 " (itoa (nth 1 blk)) " 个关键词("
+                  (if *wtf-stat-all* (strcat (itoa (nth 3 blk)) " 个备份，") "")
+                  "含标记名称、表头和数量)，汇总 " (wtf:stat-fmt-total (nth 2 blk)) " 台"))
         (set_tile "stat_status" "复制失败")
       )
     )
     (set_tile "stat_status" "无可复制内容，请先点击上方标记按钮")
+  )
+)
+
+;; ============================================================
+;;  标记统计: 复制全部标记的统计结果到剪贴板
+;;  按标记定义顺序从上往下排列，每个标记一个块(格式见 wtf:stat-block)，
+;;  不同标记之间空一行，没有关键词的标记不输出；统计范围跟随当前的当前备份/全部备份选择。
+;;  以制表符分列、回车换行分行，可直接粘贴到EXCEL
+;; ============================================================
+(defun wtf:stat-copy ( / lines blk idx nkw ntag ngrp txt)
+  (setq lines nil)
+  (setq nkw 0)
+  (setq ntag 0)
+  (setq ngrp 0)
+  (setq idx 1)
+  (repeat (length *wtf-mark-defs*)
+    (setq blk (wtf:stat-block idx))
+    (if blk
+      (progn
+        ;; 标记之间空一行
+        (if lines (setq lines (append lines (list ""))))
+        (setq lines (append lines (car blk)))
+        (setq nkw (+ nkw (nth 1 blk)))
+        (setq ngrp (max ngrp (nth 3 blk)))
+        (setq ntag (1+ ntag))
+      )
+    )
+    (setq idx (1+ idx))
+  )
+  (if lines
+    (progn
+      (setq txt (wtf:join-strings lines "\r\n"))
+      (if (wtf:set-clipboard txt)
+        (set_tile "stat_status"
+          (strcat "已复制全部 " (itoa ntag) " 个标记、" (itoa nkw) " 条关键词记录("
+                  (if *wtf-stat-all* (strcat "涉及 " (itoa ngrp) " 个备份，") "")
+                  "标记之间空一行)"))
+        (set_tile "stat_status" "复制失败")
+      )
+    )
+    (set_tile "stat_status" "无可复制内容，当前范围内没有已定义标记的关键词")
+  )
+)
+
+;; ============================================================
+;;  标记统计: 汇总表复制到剪贴板
+;;  汇总各关键词定义的标记(图类型)，标记名称后附加该标记在标记定义中的顺序号，如 名称(2)；
+;;  一个关键词有多个标记时用顿号连接，按标记定义顺序，
+;;  只汇总至少定义了一个标记的关键词，不受上方当前选中的标记按钮影响。
+;;  当前备份: 两列格式，首行表头: 编号  图类型
+;;  全部备份: 三列格式，首行表头: 分区  编号  图类型；
+;;    每个备份的第一行第1列写备份名(其余行第1列留空，可在EXCEL中合并单元格)，
+;;    各备份依次连续排列，不空行(处理方式同复制按钮)
+;;  以制表符分列、回车换行分行，可直接粘贴到EXCEL
+;; ============================================================
+(defun wtf:stat-summary ( / all-mode lines src kw marks names idx nm is-first nkw nbk txt)
+  (setq all-mode *wtf-stat-all*)
+  (setq lines (list (if all-mode "分区\t编号\t图类型" "编号\t图类型")))
+  (setq nkw 0)
+  (setq nbk 0)
+  (foreach src (wtf:stat-sources)
+    (if (or all-mode (cadr src))
+      (progn
+        (setq is-first T)
+        (foreach kw (nth 2 src)
+          (setq marks (cdr (assoc kw (nth 4 src))))
+          ;; 按该备份自己的标记定义顺序取标记名称
+          (setq names nil)
+          (setq idx 1)
+          (foreach nm (nth 3 src)
+            (if (and (member idx marks) nm (/= nm ""))
+              (setq names (append names (list (strcat nm "(" (itoa idx) ")"))))
+            )
+            (setq idx (1+ idx))
+          )
+          (if names
+            (progn
+              (setq lines
+                (append lines
+                  (list
+                    (strcat
+                      (if all-mode (strcat (if is-first (car src) "") "\t") "")
+                      kw "\t" (wtf:join-strings names "、")))))
+              (setq is-first nil)
+              (setq nkw (1+ nkw))
+            )
+          )
+        )
+        ;; 本备份至少有一个已标记的关键词才计入备份数
+        (if (null is-first) (setq nbk (1+ nbk)))
+      )
+    )
+  )
+  (if (> nkw 0)
+    (progn
+      (setq txt (wtf:join-strings lines "\r\n"))
+      (if (wtf:set-clipboard txt)
+        (set_tile "stat_status"
+          (strcat "已复制汇总表: " (itoa nkw) " 个已标记关键词("
+                  (if all-mode (strcat (itoa nbk) " 个备份，") "")
+                  "含表头)"))
+        (set_tile "stat_status" "汇总复制失败")
+      )
+    )
+    (set_tile "stat_status" "没有已定义标记的关键词，无可汇总内容")
   )
 )
 
@@ -2503,13 +3981,14 @@
 
 ;; ============================================================
 ;;  标记统计对话框
-;;  每个标记生成一个按钮，点击后列表区显示含此标记的关键词
+;;  每个标记生成一个按钮，点击后列表区显示含此标记的关键词，显示完成后自动复制当前显示的标记
 ;;  点击列表项可定位到该关键词(与主界面关键词列表行为一致)，返回码8
 ;; ============================================================
 (defun wtf:mark-stat-dialog ( / dcl_id i ret)
   ;; 重置当前显示列表和待定位关键词，保留 *wtf-stat-last-idx* 和 *wtf-stat-last-sel*
   ;; (定位返回后重新打开时恢复上次标记列表及滚动位置)
   (setq *wtf-stat-current* nil)
+  (setq *wtf-stat-groups* nil)
   (setq *wtf-stat-locate-kw* nil)
   (wtf:write-dcl)
   (setq dcl_id (load_dialog *wtf-dcl-file*))
@@ -2520,7 +3999,7 @@
       (setq i 1)
       (repeat (length *wtf-mark-defs*)
         (action_tile (strcat "stat_btn_" (itoa i))
-                     (strcat "(wtf:stat-show " (itoa i) ")"))
+                     (strcat "(wtf:stat-show " (itoa i) ") (if *wtf-stat-groups* (wtf:stat-copy-current))"))
         (setq i (1+ i))
       )
       (action_tile "stat_list"
@@ -2531,13 +4010,24 @@
              (setq *wtf-stat-last-sel* stat-sel-idx)
              (if (and *wtf-stat-current*
                       (>= stat-sel-idx 0)
-                      (< stat-sel-idx (length *wtf-stat-current*)))
+                      (< stat-sel-idx (length *wtf-stat-current*))
+                      (nth stat-sel-idx *wtf-stat-current*))
                (progn
                  (setq *wtf-stat-locate-kw* (nth stat-sel-idx *wtf-stat-current*))
                  (done_dialog 8))
-                  (setq *wtf-stat-locate-kw* nil))))")
+               (progn
+                 (setq *wtf-stat-locate-kw* nil)
+                 (if *wtf-stat-all*
+                   (set_tile \"stat_status\" \"仅当前备份的关键词可定位\"))))))")
+      ;; 统计范围切换: 当前备份 / 全部备份(按备份名分组)
+      (action_tile "stat_scope_cur"
+        "(setq *wtf-stat-all* nil) (if *wtf-stat-last-idx* (wtf:stat-show *wtf-stat-last-idx*))")
+      (action_tile "stat_scope_all"
+        "(setq *wtf-stat-all* T) (if *wtf-stat-last-idx* (wtf:stat-show *wtf-stat-last-idx*))")
+      (set_tile (if *wtf-stat-all* "stat_scope_all" "stat_scope_cur") "1")
       (action_tile "btn_qty_def" "(wtf:qty-define-dialog dcl_id)")
       (action_tile "btn_stat_copy" "(wtf:stat-copy)")
+      (action_tile "btn_stat_summary" "(wtf:stat-summary)")
       (action_tile "btn_stat_close" "(done_dialog 0)")
       ;; 定位返回后重新打开对话框: 自动恢复上次标记对应的关键词列表及滚动位置
       (if (and *wtf-stat-last-idx*
@@ -2616,7 +4106,7 @@
 ;; ============================================================
 (defun c:WTF ( / dcl_id code old-cmdecho old-osmode
                 search-text scope sel-str sel-idx item key-result
-                kw-sel-str kw-idx last-sel stat-ret bk-sel-str bk-name)
+                kw-sel-str kw-idx last-sel stat-ret bk-sel-str bk-name bk-act scope-new)
   ;; 从图纸加载持久化数据
   (wtf:load-data)
   (setq old-cmdecho (getvar "CMDECHO"))
@@ -2693,7 +4183,8 @@
         (action_tile "tg_mark_enable"
           "(setq *wtf-mark-enabled* $value) (wtf:save-data)")
         (action_tile "tg_dual_link"
-          "(setq *wtf-dual-enabled* $value) (wtf:save-data)")
+          "(setq *wtf-dual-enabled* $value) (wtf:save-data)
+           (mode_tile \"btn_scope2\" (if (= $value \"1\") 0 1))")
 
         (action_tile "keyword_list"
           "(setq kw-sel-str (get_tile \"keyword_list\"))
@@ -2732,7 +4223,18 @@
         ;; 点击看全部按钮: 返回10，对所有结果执行定位显示实心圆
         (action_tile "btn_view_all" "(wtf:save-keyword-pos) (done_dialog 10)")
 
+        ;; 点击范围预览按钮: 返回11，回到图纸用红色矩形框标出匹配范围，若定义了第二位置范围则用绿色矩形框一并标出
+        (action_tile "btn_scope_preview" "(wtf:save-keyword-pos) (done_dialog 11)")
+
+        ;; 点击第二位置范围按钮: 返回12，回到图纸指定寻找第二个位置时使用的范围
+        (action_tile "btn_scope2" "(wtf:save-keyword-pos) (done_dialog 12)")
+
         (action_tile "btn_exit" "(wtf:save-keyword-pos) (done_dialog 0)")
+
+        ;; 匹配范围和第二位置范围都未指定时范围预览按钮置灰
+        (mode_tile "btn_scope_preview" (if (or *wtf-scope-range* *wtf-scope-range2*) 0 1))
+        ;; 第二位置范围按钮: 勾选双关联后才激活
+        (mode_tile "btn_scope2" (if (= *wtf-dual-enabled* "1") 0 1))
 
         ;; 焦点设到搜索框
         (mode_tile "search_text" 2)
@@ -2758,16 +4260,79 @@
           ;; 点击备份数据: 切换加载所选备份为当前数据
           ;; 切换前检查当前数据是否有备份，无则先备份再替换
           ((= code 8)
-            (if (wtf:has-backup)
-              nil
-              (wtf:backup-current)
-            )
-            (if (wtf:restore-backup bk-name)
-              (progn
-                (setq search-text *wtf-last-search*)
-                (setq *wtf-last-search* search-text)
-                (wtf:save-data)
-                (wtf:do-search search-text scope)
+            ;; 弹出选择框: 1=切换此备份 2=删除此备份 0=取消
+            (setq bk-act (wtf:backup-choice bk-name))
+            (cond
+              ((= bk-act 1)
+                ;; 切换前先保存当前数据(已关联备份则更新，否则新建；数量相同也不会跳过)
+                (wtf:backup-current)
+                (if (wtf:restore-backup bk-name)
+                  (progn
+                    (setq search-text *wtf-last-search*)
+                    (setq *wtf-last-search* search-text)
+                    (wtf:save-data)
+                    (wtf:do-search search-text scope)
+                  )
+                )
+              )
+              ((= bk-act 2)
+                (if (wtf:admin-verify-msg "此操作将删除所选备份，请输入管理员密码确认 (密码: admin):")
+                  (wtf:delete-backup bk-name)
+                  (princ "\n[WTF] 密码错误或已取消，未删除备份")
+                )
+              )
+              ((= bk-act 3)
+                ;; 范围指定: 引导用户框选范围(回车/ESC取消不改，输入C清除范围)
+                (setq scope-new (wtf:pick-scope "匹配范围"))
+                (cond
+                  ((eq scope-new 'cancel)
+                    (princ "\n[WTF] 已取消范围指定，范围未改变")
+                  )
+                  ((eq scope-new 'clear)
+                    (wtf:set-backup-scope bk-name nil)
+                    (princ (strcat "\n[WTF] 已清除备份【" (wtf:backup-display bk-name) "】的匹配范围，恢复全图匹配"))
+                  )
+                  (t
+                    (wtf:set-backup-scope bk-name scope-new)
+                    (princ (strcat "\n[WTF] 已设置备份【" (wtf:backup-display bk-name) "】的匹配范围: ("
+                                   (rtos (nth 0 scope-new) 2 1) ", " (rtos (nth 1 scope-new) 2 1) ") - ("
+                                   (rtos (nth 2 scope-new) 2 1) ", " (rtos (nth 3 scope-new) 2 1) ")"))
+                  )
+                )
+                ;; 范围变化后按新范围重新匹配(框选模式需重新选窗口，故仅全图模式自动刷新)
+                (if (and (= scope 'all) search-text (/= search-text ""))
+                  (wtf:do-search search-text scope)
+                )
+              )
+              ((= bk-act 4)
+                ;; 改名: 仅修改备份在列表中的显示名称
+                (wtf:backup-rename-dialog bk-name)
+              )
+              ((= bk-act 5)
+                ;; 第二位置范围: 为所选备份指定双关联寻找第二个位置时的独立匹配范围(回车/ESC取消不改，输入C清除)
+                (setq scope-new (wtf:pick-scope "第二个位置的匹配范围"))
+                (cond
+                  ((eq scope-new 'cancel)
+                    (princ "\n[WTF] 已取消，第二位置范围未改变")
+                  )
+                  ((eq scope-new 'clear)
+                    (wtf:set-backup-scope2 bk-name nil)
+                    (princ (strcat "\n[WTF] 已清除备份【" (wtf:backup-display bk-name) "】的第二位置范围，寻找第二个位置时沿用匹配范围"))
+                  )
+                  (t
+                    (wtf:set-backup-scope2 bk-name scope-new)
+                    (princ (strcat "\n[WTF] 已设置备份【" (wtf:backup-display bk-name) "】的第二位置范围: ("
+                                   (rtos (nth 0 scope-new) 2 1) ", " (rtos (nth 1 scope-new) 2 1) ") - ("
+                                   (rtos (nth 2 scope-new) 2 1) ", " (rtos (nth 3 scope-new) 2 1) ")"))
+                    (if (/= *wtf-dual-enabled* "1")
+                      (princ "\n[WTF] 提示: 当前未开启双关联，第二位置范围暂不生效")
+                    )
+                  )
+                )
+                ;; 范围变化后按新范围重新匹配(仅全图模式自动刷新)
+                (if (and (= scope 'all) search-text (/= search-text ""))
+                  (wtf:do-search search-text scope)
+                )
               )
             )
           )
@@ -2788,6 +4353,39 @@
           ;; 定位比例设置(独立对话框，返回后主界面重开重绘按钮标签)
           ((= code 9)
             (wtf:zoom-dialog)
+          )
+          ;; 范围预览: 返回图纸显示红色矩形框(匹配范围)和绿色矩形框(第二位置范围)，空格/回车/右键返回主界面，ESC退出
+          ((= code 11)
+            (if (eq (wtf:preview-scope) 'exit)
+              (setq code 0)
+            )
+          )
+          ;; 第二位置范围: 双关联寻找第二个位置时使用的独立范围(不受备份匹配范围影响)
+          ((= code 12)
+            (setq scope-new (wtf:pick-scope "第二个位置的匹配范围"))
+            (cond
+              ((eq scope-new 'cancel)
+                (princ "\n[WTF] 已取消，第二位置范围未改变")
+              )
+              ((eq scope-new 'clear)
+                (setq *wtf-scope-range2* nil)
+                (wtf:save-data)
+                (wtf:sync-backup-marks)
+                (princ "\n[WTF] 已清除第二位置范围，寻找第二个位置时沿用匹配范围")
+              )
+              (t
+                (setq *wtf-scope-range2* scope-new)
+                (wtf:save-data)
+                (wtf:sync-backup-marks)
+                (princ (strcat "\n[WTF] 已设置第二位置范围: ("
+                               (rtos (nth 0 scope-new) 2 1) ", " (rtos (nth 1 scope-new) 2 1) ") - ("
+                               (rtos (nth 2 scope-new) 2 1) ", " (rtos (nth 3 scope-new) 2 1) ")"))
+              )
+            )
+            ;; 范围变化后按新范围重新匹配(仅全图模式自动刷新)
+            (if (and (= scope 'all) search-text (/= search-text ""))
+              (wtf:do-search search-text scope)
+            )
           )
           ;; 标记统计
           ((= code 7)
@@ -2844,7 +4442,7 @@
                 (wtf:zoom-to-text item nil nil)
                 ;; 双关联开启时不写单关联映射(由双关联记录接管)
                 (if (/= *wtf-dual-enabled* "1")
-                  (wtf:save-selection search-text (nth 4 item))
+                  (wtf:save-selection search-text item)
                 )
                 ;; 保存数据到图纸
                 (wtf:save-data)
@@ -2866,7 +4464,7 @@
             (if item
               (progn
                 ;; 记录当前关键词的最后选择(保存实体句柄)
-                (wtf:save-selection search-text (nth 4 item))
+                (wtf:save-selection search-text item)
                 ;; 保存数据到图纸
                 (wtf:save-data)
                 (princ (strcat "\n[WTF] 已将【" search-text "】映射到选择的结果"))

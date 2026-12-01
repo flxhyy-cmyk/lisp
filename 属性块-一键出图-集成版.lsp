@@ -32,6 +32,86 @@
 ;;;
 ;;;   本文件编码 ANSI/GBK，无 BOM。
 ;;; ================================================================
+;;;
+;;; ================================================================
+;;; ★ 维护索引（改代码前先看这里；用【函数名/关键词】搜，行号会漂移）
+;;; ================================================================
+;;;
+;;; 【0 改文件的流程】
+;;;   · 文件是 ANSI/GBK：先 auto-detect-encoding 转 UTF-8 → 改 →
+;;;     check-parens 校验括号 → to-ansi 转回（lisp-code-spec 技能）。
+;;;   · 模块顺序 = 依赖顺序：一 GKC → 二 GH → 三 XBT → 四 PGT → 五 PLT
+;;;     → 六 CZT。每个模块头的「;;; 模块 X、」分隔线可直接搜到。
+;;;   · 没有 CAD 环境就跑不了：改完只能括号校验 + 人工核对，务必让
+;;;     用户在 CAD 里拿一份真清单试跑。
+;;;
+;;; 【1 箱变（XBW）主调用链】—— 命令 CZT → 对话框/剪贴板 → czt:text
+;;;   czt:ex            调度总入口（判型 / 脏图拒跑 / DRY / WIPE / 三步走）
+;;;     ├ 1/3 铺壳    xbt:run → xbt:go     只铺：图框 + 2 枚表头 + 柜块
+;;;     │                                  + 占位块；【不写任何属性值】
+;;;     │             xbt:go 里调 gh:apply 加行高（块定义会被克隆，句柄变）
+;;;     ├ 2/3 灌数    plt:run → plt:go     柜数据 / 表头属性 / 槽位 / 图签
+;;;     ├ 2.5 核对    xbt:fithdr           表头铜排规格宽度 <= 40（见 3）
+;;;     └ 3/3 读回    plt:scan             数柜 / 表头 / 槽位，对期望值
+;;;   KYN28 分支：pgt:run 铺壳 → plt:run 灌数（不走 xbt:*，不做宽度核对）
+;;;   判型：清单里「表头」行 >= 2 条 → XBW（箱变两段），否则 KYN28；
+;;;         模式串可强制（czt:fl 认 KYN28 / XBW / BOX / DRY / WIPE）。
+;;;
+;;; 【2 功能 → 位置速查】（搜函数名）
+;;;   清单解析（柜头 @ / 元件行 / 表头行 / 图签行 / # 槽位顺序块）
+;;;                         plt:parse、plt:sdefs、plt:segs
+;;;   槽位分配（元件落哪个槽）  plt:plan（单段）、plt:planseg（箱变分段）
+;;;   写属性值（entmod 组码 1）  plt:put；规格多行落位 plt:putspec；
+;;;                         多行居中 plt:midrow；位移 plt:shdy
+;;;   表头属性写入位置        plt:go 里「表头：信息区与槽位表」那段
+;;;                         （主母线规格 / 电压等级 / 元件NN名称 / 型号）
+;;;   图签 7 格（独立 TEXT）   plt:tbgo、*plt:tb-cells*
+;;;   显示宽度估算 / 拆行      plt:em、plt:wrap（*plt:slot-col* 规格栏容宽）
+;;;   行高计划（每槽几行）     xbt:rowplan（封顶 *xbt:rowsmax*）
+;;;   加行高 / 增减槽位        gh:apply（GGH）/ gkc:expand、gkc:rebuild（GKC）
+;;;   箱变几何（落点/装不下）   xbt:go 里 *xbt:padl* *xbt:padt* *xbt:phgap*
+;;;   表头铜排规格宽度核对     xbt:fithdr / xbt:fit1（常量 *xbt:hdr-maxw* 等）
+;;;   清单入口（剪贴板/文件/DCL） czt:clip*、czt:go、czt:text、c:CZT
+;;;   读回导出（图 -> 清单文本）  czt:dump*、czt:dumpclip
+;;;
+;;; 【3 表头铜排规格宽度核对（2026-10-01 增）】
+;;;   · 对象 = 表头块属性「主母线规格」（*plt:tag-hdr*），高压低压两枚都核。
+;;;   · 口径 = 文字实际宽度 <= *xbt:hdr-maxw*（40，= 表头块宽 hw）；超了只改
+;;;     该 ATTRIB 的宽度系数（组码 41），不动字高与落点。
+;;;   · 宽度 = textbox 实量（系数 1.0 / 0.5 各量一次，成 2 倍才信）；量不到
+;;;     退回 plt:em × 字高估算；对正为对齐/调整（72=3/5）的属性跳过。
+;;;   · 不超时还原成块定义 ATTDEF 的原字宽 -> 重复跑幂等。
+;;;   · 挂载点：czt:ex 里 plt:run 之后、读回之前，仅 kw = "XBW" 且非 DRY；
+;;;     用 vl-catch-all-apply 包着，出错只报不拦。
+;;;   · 下限 *xbt:hdr-minwf* 0.1，压到低于 *xbt:hdr-warnwf* 0.5 提示字很扁。
+;;;
+;;; 【4 关键口径与已知的坑】（都是前人实测得来的，别凭记忆改）
+;;;   · 认块靠【标签】不靠块名：柜块 = 带「柜号」属性的 INSERT；
+;;;     表头块 = 带「主母线规格」属性的 INSERT。块名会被 GKC 克隆污染
+;;;     （柜块模版-排 / 表头块模版-表头 / 开关柜-AH01-AH01…）。
+;;;   · 表头顺序 = 按插入点 x 从左到右（plt:hsort）：第 1 枚高压、第 2 枚
+;;;     低压；清单第 j 条「表头」行对应第 j 枚、第 j 段。
+;;;   · 箱变两段【各自从第 1 槽起】编号；槽数 = max(高压段, 低压段)；
+;;;     块定义两段共用，行高计划逐槽取两段最大 -> 两段天然等高。
+;;;   · XBT 只铺壳，PLT 才灌数；占位块必须在加行高【之后】才插（否则被
+;;;     gh:apply 的按几何补齐卷进去空转）。
+;;;   · 加行高 / 增减槽位会克隆块定义、句柄全变；取句柄要在改名之前。
+;;;   · 表头块没有「规格」属性，gh:cur 恒 0，表头行数要取 max 1（gh:baseda）。
+;;;   · 对正（非左对齐）属性的落点是组码 11；改位置只能按【相对位移】
+;;;     同时挪 10/11（plt:shdy），绝不能把两点设成同一个值。
+;;;   · 写属性值走 entmod 改组码 1 + entupd，不走 COM。
+;;;   · substr / strlen 在 DBCS 下按【字节】计数（中文 2 字节），切含中文
+;;;     的串一律按字节下标（plt:bcut / plt:lbk 的写法）。
+;;;   · 常用尺寸：表头块宽 40、柜块宽 35、图框宽 420、左边距 35、顶距 14、
+;;;     行距 6.0；块高 = 124 + 6 × 总行数（15 槽基础高 214 / 14 槽 208）。
+;;;   · 脏图（图上已有柜块）默认拒跑，要重铺用 wipe；全程不存盘。
+;;;   · DCL 对话框开着时跑 command 会把 CAD 卡死 —— 出图一律在对话框关掉
+;;;     之后执行。
+;;;
+;;; 【5 修改记录】
+;;;   2026-10-01  增：箱变表头铜排规格宽度核对（xbt:fithdr / xbt:fit1，
+;;;               czt:ex 挂载）；czt:ex 局部变量加 r3。
+;;; ================================================================
 
 (vl-load-com)
 (if (not (boundp 'SEP)) (setq SEP (chr 10)))
@@ -2245,6 +2325,9 @@
 ;;;   2 占位块在【加行高之后】才插 —— gh:apply 会按几何补齐整排，
 ;;;     占位块不是槽位块，先插进去会被卷进分组空转一轮
 ;;;   3 不存盘 —— 落不落盘你自己定
+;;;   4 表头铜排规格（主母线规格）文字宽度不得超过 40（= 表头块宽）：
+;;;     灌数之后由 CZT 调 (xbt:fithdr) 核对，超了只压该属性的宽度系数
+;;;     （见「三·五」节，2026-10-01 增）
 ;;;
 ;;; 编码：ANSI/GBK 无 BOM
 ;;; ============================================================
@@ -2632,6 +2715,151 @@
         )
       )
     )
+
+;; ================================================================
+;; 三·五、表头「主母线规格」（铜排规格）宽度核对（2026-10-01 增）
+;; ================================================================
+;;   箱变低压表头的铜排规格常写成「TMY-100*8 N80*8 PE50*5」这种长串，
+;;   按块定义原来的字宽写进去会压出表头格子。
+;;   口径：规格文字的【实际宽度】不得超过 *xbt:hdr-maxw*（40 = 表头块宽）；
+;;         超了就只调该属性的【宽度系数】（组码 41）把字压窄到刚好放下，
+;;         不动字高、不动落点（对齐点不变，居中的仍居中）。
+;;   · 必须在灌数（PLT）之后跑 —— 值写进去了才量得出宽度。
+;;     CZT 箱变流程在「2/3 灌数」之后自动调；也可手动 (xbt:fithdr) 重核。
+;;   · 高压 / 低压两枚表头都核；不超的字宽还原成块定义里的原字宽
+;;     （所以重复跑幂等，规格改短后字宽会自己复原，不会一直压着）。
+;;   · 宽度 = textbox 实量；量不到（MTEXT 属性等）退回按字数估算并在
+;;     报告里注明。对正方式为「对齐 / 调整」的属性宽度系数不起作用，不动。
+(setq *xbt:hdr-maxw*   40.0)   ; 铜排规格文字宽度上限（图纸单位，= 表头块宽）
+(setq *xbt:hdr-minwf*   0.1)   ; 宽度系数下限（压到这还放不下就报警告）
+(setq *xbt:hdr-warnwf*  0.5)   ; 压得比它还窄 -> 提示「字会很扁」
+
+;; 文字实际宽度（textbox 量）；量不到返回 nil
+(defun xbt:tw (ed / bx)
+  (setq bx (vl-catch-all-apply 'textbox (list ed)))
+  (if (and bx (not (vl-catch-all-error-p bx)) (listp bx) (car bx) (cadr bx))
+    (- (car (cadr bx)) (car (car bx)))
+    nil
+  )
+)
+
+;; 实体表里把宽度系数（组码 41）换成 wf
+(defun xbt:setwf (ed wf / p)
+  (setq p (assoc 41 ed))
+  (if p
+    (subst (cons 41 wf) p ed)
+    (append ed (list (cons 41 wf)))
+  )
+)
+
+;; 块定义里某标签的 ATTDEF 宽度系数（找不到返回 nil）
+(defun xbt:defwf (bn tg / e ed r)
+  (setq e (tblobjname "BLOCK" bn) r nil)
+  (if e
+    (progn
+      (setq e (entnext e))
+      (while (and e (null r) (/= "ENDBLK" (cdr (assoc 0 (setq ed (entget e))))))
+        (if (and (= "ATTDEF" (cdr (assoc 0 ed))) (= tg (cdr (assoc 2 ed))))
+          (setq r (cdr (assoc 41 ed)))
+        )
+        (setq e (entnext e))
+      )
+    )
+  )
+  r
+)
+
+;; 核对 / 压窄【一枚】表头的「主母线规格」
+;;   返回 (状态 规格文本 原字宽下的宽 最终宽 原系数 最终系数 是否估算)
+;;   状态：NONE 没有该属性 / EMPTY 值为空 / SKIP 对正为对齐或调整 /
+;;         OK 不超 / FIT 超了已压到刚好放下 / MIN 压到下限仍放不下
+;;   宽度随宽度系数【线性】变化：宽 = u × 系数，u = 系数 1.0 时的宽。
+;;   u 用 textbox 在系数 1.0 / 0.5 各量一次（两次成 2 倍关系才信 textbox
+;;   认组码 41），不认或量不到就按 plt:em × 字高估算。
+(defun xbt:fit1 (ref / bn atts p e ed val hj h wf0 base ua ub u est w0 wf1 w1)
+  (setq bn   (cdr (assoc 2 (entget ref)))
+        atts (plt:atts ref)
+        p    (assoc *plt:tag-hdr* atts))
+  (if (null p)
+    (list "NONE")
+    (progn
+      (setq e (cdr p) ed (entget e))
+      (setq val (cdr (assoc 1 ed)) hj (cdr (assoc 72 ed)) h (cdr (assoc 40 ed)))
+      (setq wf0  (cdr (assoc 41 ed))
+            wf0  (if wf0 wf0 1.0)
+            base (xbt:defwf bn *plt:tag-hdr*)
+            base (if (and base (> base 0.0)) base wf0))
+      (cond
+        ((or (null val) (= val "")) (list "EMPTY" ""))
+        ((member hj '(3 5)) (list "SKIP" val))
+        (T
+         (setq ua (xbt:tw (xbt:setwf ed 1.0))
+               ub (xbt:tw (xbt:setwf ed 0.5)))
+         (if (and ua ub (> ua 0.0) (< (abs (- ub (* 0.5 ua))) (* 0.02 ua)))
+           (setq u ua est nil)
+           (setq u (* (plt:em val) (if (and h (> h 0.0)) h 3.0)) est T)
+         )
+         (setq w0 (* u base))
+         (setq wf1 (if (<= w0 *xbt:hdr-maxw*)
+                     base
+                     (max *xbt:hdr-minwf* (/ (* *xbt:hdr-maxw* 0.999) u))))
+         (setq w1 (* u wf1))
+         (if (> (abs (- wf1 wf0)) 0.000001)
+           (progn (entmod (xbt:setwf ed wf1)) (entupd e))
+         )
+         (list (cond ((<= w0 *xbt:hdr-maxw*) "OK")
+                     ((> w1 (+ *xbt:hdr-maxw* 0.000001)) "MIN")
+                     (T "FIT"))
+               val w0 w1 wf0 wf1 est)
+        )
+      )
+    )
+  )
+)
+
+;; 核对图上全部表头（左 -> 右）-> 报告文本
+(defun xbt:fithdr ( / sc hs hi ref lb r st out)
+  (setq sc (plt:scan) hs (cadr sc) hi 0)
+  (setq out (strcat "—— 表头铜排规格宽度核对（上限 " (rtos *xbt:hdr-maxw* 2 0) "）——"))
+  (if (null hs)
+    (setq out (strcat out SEP "  图上没找到表头块，没核。"))
+    (foreach ref hs
+      (setq hi (1+ hi))
+      (setq lb (if (= (length hs) 2)
+                 (if (= hi 1) "高压表头" "低压表头")
+                 (strcat "表头" (itoa hi))))
+      (setq r (xbt:fit1 ref) st (car r))
+      (setq out
+        (strcat out SEP "  " lb "："
+          (cond
+            ((= st "NONE")
+             (strcat "没有「" *plt:tag-hdr* "」属性，没核。"))
+            ((= st "EMPTY") "铜排规格为空，不用核。")
+            ((= st "SKIP")
+             (strcat "铜排规格「" (nth 1 r) "」的对正方式是对齐/调整，宽度系数不起作用，没动。"))
+            ((= st "OK")
+             (strcat "铜排规格「" (nth 1 r) "」宽 " (rtos (nth 2 r) 2 1)
+                     " 不超 " (rtos *xbt:hdr-maxw* 2 0) "，字宽系数 "
+                     (rtos (nth 5 r) 2 2) "，不用压。"))
+            (T
+             (strcat "铜排规格「" (nth 1 r) "」原字宽下宽 " (rtos (nth 2 r) 2 1)
+                     " 超 " (rtos *xbt:hdr-maxw* 2 0) "，已把宽度系数 "
+                     (rtos (nth 4 r) 2 2) " -> " (rtos (nth 5 r) 2 2)
+                     "，压后宽 " (rtos (nth 3 r) 2 1)
+                     (if (= st "MIN")
+                       (strcat "；★ 已压到下限 " (rtos *xbt:hdr-minwf* 2 2)
+                               " 仍放不下，请缩短规格写法")
+                       "")
+                     (if (and (/= st "MIN") (< (nth 5 r) *xbt:hdr-warnwf*))
+                       "；字压得很扁，建议缩短规格写法"
+                       ""))))
+          (if (and (nth 6 r) (member st '("OK" "FIT" "MIN")))
+            "（textbox 量不到，宽度是按字数估算的，请肉眼复核）"
+            "")))
+    )
+  )
+  out
+)
 
 ;; ================================================================
 ;; 四、入口
@@ -3723,14 +3951,42 @@
   k
 )
 
+;; 名称排序键：def（槽位顺序定义）里有这个名称就用它的槽号当次序；
+;;   没有的名称按 nmorder（该名称在清单里首次出现的先后，去重过）
+;;   接在所有 def 名称之后。
+;;   —— 2026-09-27 实测发现：def 是网页生成器写的「核对表」，一个
+;;   名称只登记一条，不管这个名称在图上有几种不同型号；如果直接把
+;;   def 的槽号当【最终槽号】用，会导致「名称相同、型号不同」的第二
+;;   个型号在 def 里找不到自己专属的槽号，退化成随便捡当前最小空槽——
+;;   这时前面全部名称大多已经把槽占满，第二个型号只能被甩到最后，
+;;   跟第一个型号（本该紧挨着的同名元件）离得老远，不再相邻。
+;;   根本解法：def 不能当【绝对槽号】使，只能当【名称先后次序】使——
+;;   具体槽号在下面按这个次序【连续流水分配】，同名（不管型号是否
+;;   相同）的所有条目排序键相同，天然挨在一起，不会被别的名称插队
+;;   隔开。
+(defun plt:nmrank (nm d nmorder / p i x)
+  (setq p (assoc nm d))
+  (if p
+    (cdr p)
+    (progn
+      (setq i 0 x nmorder)
+      (while (and x (/= (car x) nm)) (setq x (cdr x) i (1+ i)))
+      (+ 100000 i)
+    )
+  )
+)
+
 ;; 柜表 -> ((键 . 槽号) ...) 与需要的槽数
 ;;   键 = 名称 + tab + 型号（同名不同型号各自占槽，与 MCP 口径一致）
 ;;   def = 本段的槽位顺序定义 ((槽号 . 名称) ...) —— 清单末尾网页生成器
 ;;         写回的「# 槽位顺序」块（plt:sdefs 解析）；nil = 没写这块，退回老规则
 ;;   ① 显式槽号先登记（同名冲突取小的）
-;;   ② 没给槽号的：先查 def —— 名称命中且那个槽还空着就落这位；
-;;      定义里没有的，按首次出现顺序取最小空槽
-(defun plt:plan1 (cabs def / map used key k e slot need d sd)
+;;   ② 没给槽号的：按【名称】分组、组内按型号首次出现的先后排定次序
+;;      （名称次序：def 有的按 def，没有的接在后面按首次出现），
+;;      再按这个次序【连续流水】分配槽号（跳过①已占用的）——
+;;      同名元件（型号是否相同不论）因此总是连号相邻。
+(defun plt:plan1 (cabs def / map used key k e slot need d nmorder items
+                       idx triples tp)
   (setq map nil used nil)
   (setq d (mapcar '(lambda (p) (cons (cdr p) (car p))) def))
   (foreach cab cabs
@@ -3749,25 +4005,45 @@
       )
     )
   )
+  ;; 收集没给槽号、也没被①登记过的 key，按首次出现顺序去重；
+  ;;   同时收集「名称」按首次出现顺序去重的 nmorder，供排序键用
+  (setq nmorder nil items nil)
   (foreach cab cabs
     (foreach e (nth 7 cab)
       (if (null (car e))
         (progn
           (setq key (strcat (cadr e) "\t" (caddr e)))
-          (if (null (assoc key map))
-            (progn
-              (setq sd (cdr (assoc (cadr e) d)))
-              (if (and sd (not (member sd used)))
-                (setq slot sd)
-                (setq slot (plt:freeslot used))
-              )
-              (setq map (cons (cons key slot) map))
-              (setq used (cons slot used))
-            )
+          (if (and (null (assoc key map)) (null (assoc key items)))
+            (setq items (cons (cons key (cadr e)) items))
+          )
+          (if (not (member (cadr e) nmorder))
+            (setq nmorder (cons (cadr e) nmorder))
           )
         )
       )
     )
+  )
+  (setq items (reverse items))       ; ((键 . 名称) ...) 首次出现顺序
+  (setq nmorder (reverse nmorder))   ; (名称 ...) 首次出现顺序
+  ;; 按 (名称排序键 , 原始先后位置) 两级排序：名称排序键相同（同名）
+  ;;   时按原始出现顺序保住型号先后，不同名称按排序键分组排开
+  (setq idx 0 triples nil)
+  (foreach it items
+    (setq triples (cons (list (plt:nmrank (cdr it) d nmorder) idx (car it)) triples))
+    (setq idx (1+ idx))
+  )
+  (setq triples (reverse triples))
+  (setq triples
+    (vl-sort triples
+      '(lambda (a b)
+         (if (= (car a) (car b)) (< (cadr a) (cadr b)) (< (car a) (car b)))
+       )
+    )
+  )
+  (foreach tp triples
+    (setq slot (plt:freeslot used))
+    (setq map (cons (cons (caddr tp) slot) map))
+    (setq used (cons slot used))
   )
   (setq need 0)
   (foreach kv map
@@ -4761,6 +5037,8 @@
 ;;; ----------------------------------------------------------------
 ;;; 规矩：不存盘、不截图；脏图（图上已有柜块）默认拒跑
 ;;; 判型：清单里「表头」行 >= 2 条 → 箱变两段；否则 KYN28
+;;; 箱变附加步骤（2026-10-01 增）：灌数之后自动核对表头「主母线规格」
+;;;   （铜排规格）文字宽度，超过 40 就压该属性的宽度系数，见 xbt:fithdr
 ;;; 本文件编码 ANSI/GBK，无 BOM；
 ;;; 清单 txt 支持 GBK 与 UTF-8（含/不含 BOM）—— 自动判，不用手动转存
 ;;; 本文件是【单文件集成版】：把铺图 PGT / 箱变 XBT / 批量填数 PLT /
@@ -4983,7 +5261,7 @@
 ;; ================================================================
 
 ;; 回包走 *czt:out*，末尾返回它（可与 princ 并行：命令行能看，程序能抓）
-(defun czt:ex (tx src mode / fl dry wp kw hd need cabs cc r1 r2 sc res ok)
+(defun czt:ex (tx src mode / fl dry wp kw hd need cabs cc r1 r2 r3 sc res ok)
   (setq *czt:out* "")
   (setq fl  (czt:fl mode)
         dry (if (member "DRY" fl) T nil)
@@ -5031,6 +5309,17 @@
          (czt:say "—— 2/3 灌数 PLT（柜数据 + 表头 + 图签）——")
          (setq r2 (plt:run tx))
          (czt:say r2)
+         ;; 箱变：灌数之后核对表头「主母线规格」（铜排规格）文字宽度，
+         ;;   超 40 就压宽度系数；出错只报不拦，不影响出图与读回
+         (if (and (= kw "XBW") (czt:has "XBT:FITHDR"))
+           (progn
+             (setq r3 (vl-catch-all-apply 'xbt:fithdr nil))
+             (czt:say (if (vl-catch-all-error-p r3)
+                        (strcat "[表头宽度核对] 出错，已跳过（不影响出图）："
+                                (vl-catch-all-error-message r3))
+                        r3))
+           )
+         )
          (setq sc  (plt:scan)
                res (list (length (car sc)) (length (cadr sc)) (caddr sc)))
          (setq ok  (and (= (car res) (length cabs)) (= (caddr res) (if need need 0))))

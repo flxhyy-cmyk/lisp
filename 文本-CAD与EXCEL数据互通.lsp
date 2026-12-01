@@ -1743,7 +1743,7 @@ p
 	  (SETVAR "EXPERT" 5)
          (SETVAR "CECOLOR" "BYLAYER")
          (SETVAR "celtype" "BYLAYER")
-	  (SETVAR "LWDISPLAY" 1)
+	; (SETVAR "LWDISPLAY" 1)
 	  (SETVAR "CELTSCALE" 1)
 	  (SETVAR "PLINEGEN" 1)
 	  

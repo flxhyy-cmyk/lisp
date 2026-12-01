@@ -14,10 +14,14 @@
 ;;;   槽要「规格或数量」有值才算数据（整槽全空 = 不是数据，不占行）
 ;;;   数量空 / 非数字 / 非正 -> 按 1 计入（与 UPDBOM 同）
 ;;;
-;;; 表头怎么配
-;;;   同排（y 差 <= 8）+ 在柜块左边 + 离得最近的那一枚（与 UPDBOM 同口径）。
-;;;   柜块自己就带 元件NN名称/型号 的（箱变那种单块样式）不用表头，
-;;;   直接用本柜的值。
+;;; 表头怎么配（2026-09-26 起兼容箱变双表头）
+;;;   先按 y 分行；排内柜按 x 从左到右用「槽号回绕」判段（段内槽号全局
+;;;   连续，本柜最小数据槽号 <= 前排最大槽号 = 回绕 = 新段开始，与 CZT
+;;;   反向导出 / PLT 正向写入同口径）；排内段数 = 表头数时：
+;;;     第 si 段 <-> 同排从左到右第 si 枚表头（PLT 各写各段）
+;;;   段数与表头数对不上（如单段 XBT 也插两枚表头、但写的是同一份）
+;;;   -> 退回老规则：同排 + 在柜块左边 + 离得最近（与 UPDBOM 同口径）。
+;;;   柜块自己就带 元件NN名称/型号 的（单块样式）不用表头，直接用本柜的值。
 ;;;
 ;;; 写回去哪
 ;;;   名称 / 型号 -> 写回【表头块】对应槽（单块样式则写回柜块自己）；
@@ -298,6 +302,8 @@
 )
 
 ;; 给一台柜配表头：同排（|dy| <= 容差）+ 在柜左边 + x 最大（离得最近）
+;;   老规则，只作退回路径用 —— 箱变双表头（表头在整排两端）下，低压段
+;;   的柜左边最近仍是高压表头，槽号两段各自从 1 起又撞号，会张冠李戴。
 (defun bms:pair (hdrs cab / best bx cx cy hx hy)
   (setq cx (cadr cab) cy (caddr cab) best nil bx nil)
   (foreach h hdrs
@@ -309,19 +315,132 @@
   best
 )
 
+;; ----------------------------------------------------------------
+;; 配对总表（箱变双表头兼容）—— 与 CZT 反向导出 / PLT 正向写入同口径：
+;;   · 槽号回绕判段：PLT 分段时各段独立从第 1 槽起编号，段内槽号全局
+;;     连续 -> 本柜最小数据槽号 <= 前排已见最大槽号 = 回绕 = 新段开始
+;;   · 第 si 段 <-> 同排从左到右第 si 枚表头（PLT 各写各段）
+;;   · 排内段数 /= 表头数 -> 退回 bms:pair 老规则逐柜配
+;;     （单段 XBT 也插两枚表头，但 PLT 单段时两枚写的是同一份，退回正确）
+;; ----------------------------------------------------------------
+
+;; 柜的【有数据槽号】-> (最小 . 最大)；整台没数据（空柜）nil
+;;   注意不能用 bms:slots 的全槽号 —— 块定义里 1..N 槽的属性标签恒在，
+;;   全空槽也在，必须只数「规格或数量非空」的槽（同 czt:dump-slots 口径）
+(defun bms:datamm (cab / s ks)
+  (setq ks nil)
+  (foreach s (bms:slots (nth 3 cab))
+    (if (or (/= (bms:trim (nth 2 (cdr s))) "")
+            (/= (bms:trim (nth 3 (cdr s))) ""))
+      (setq ks (cons (car s) ks))
+    )
+  )
+  (if ks (cons (apply 'min ks) (apply 'max ks)) nil)
+)
+
+;; 块表按插入点 x 升序（左 -> 右 = 图上的段序 / 表头序）
+(defun bms:xsort (blks)
+  (vl-sort blks '(lambda (a b) (< (cadr a) (cadr b))))
+)
+
+;; 一排柜（已按 x 升序）-> 分段 ((柜 ...) ...)，段序 = 从左到右
+;;   空柜（无数据槽）跟当前段 —— 它不出材料行，配错段也无害
+(defun bms:segrow (xcabs / out cur mx mm mi)
+  (setq out nil cur nil mx 0)
+  (foreach c xcabs
+    (setq mm (bms:datamm c))
+    (if (null mm)
+      (setq cur (append cur (list c)))
+      (progn
+        (setq mi (car mm))
+        (if (and cur (> mi mx))
+          (setq cur (append cur (list c)))
+          (progn
+            (if cur (setq out (append out (list cur))))
+            (setq cur (list c) mx 0)
+          )
+        )
+        (if (> (cdr mm) mx) (setq mx (cdr mm)))
+      )
+    )
+  )
+  (if cur (setq out (append out (list cur))))
+  out
+)
+
+;; 全图配对总表 -> ((柜图元名 . 表头或nil) ...)
+;;   柜先按 y 分行，表头就近并入柜排（并不进任何柜排的表头不参与配对，
+;;   与老规则一致）；排内段数 = 表头数走「第 si 段配第 si 枚表头」，
+;;   否则退回 bms:pair 老规则（左边最近）。
+(defun bms:pairmap (cabs hdrs / rows y hit r row out rc rh segs si seg c h hh)
+  ;; 1) 柜按 y 分行，row = (y 柜表 表头表)
+  (setq rows nil)
+  (foreach c cabs
+    (setq y (caddr c) hit nil)
+    (foreach r rows
+      (if (and (null hit) (<= (abs (- y (car r))) *bms:hdr-tol*))
+        (progn
+          (setq hit T)
+          (setq rows (subst (list (car r) (append (cadr r) (list c)) (caddr r))
+                            r rows))
+        )
+      )
+    )
+    (if (null hit) (setq rows (append rows (list (list y (list c) nil)))))
+  )
+  ;; 2) 表头并入第一排 y 对得上的柜排
+  (foreach h hdrs
+    (setq y (caddr h) hit nil)
+    (foreach r rows
+      (if (and (null hit) (<= (abs (- y (car r))) *bms:hdr-tol*))
+        (progn
+          (setq hit T)
+          (setq rows (subst (list (car r) (cadr r) (append (caddr r) (list h)))
+                            r rows))
+        )
+      )
+    )
+  )
+  ;; 3) 逐排配对
+  (setq out nil)
+  (foreach row rows
+    (setq rc (bms:xsort (cadr row)) rh (bms:xsort (caddr row)))
+    (setq segs (bms:segrow rc))
+    (if (and rh (= (length segs) (length rh)))
+      (progn
+        (setq si 0)
+        (foreach seg segs
+          (setq hh (nth si rh) si (1+ si))
+          (foreach c seg (setq out (cons (cons (car c) hh) out)))
+        )
+      )
+      (foreach c rc (setq out (cons (cons (car c) (bms:pair rh c)) out)))
+    )
+  )
+  out
+)
+
 ;; ================================================================
 ;; 三、汇总
 ;; ================================================================
 ;; 行 = (名称 型号 规格 数量 名称来源表 型号来源表 规格来源表)
 ;;   来源表 = ((块图元名 . 槽号) ...)
 ;;   数量 = 全图同「名称+型号+规格」的槽位数量之和
+;;   行序 = 表头块（或单块样式的柜块自己）内槽位「从上往下」（元件01/02/…
+;;     槽号升序）的原始顺序，按表头/柜块第一次出现的先后分组；不再按
+;;     「名称|型号|规格」字符串码序整体重排。
 ;; ================================================================
 (defun bms:collect ( / sc cabs hdrs dic cab sl hdr hsl s k spec qty hs
-                       nm md q nmsrc mdsrc spsrc key hit keys)
+                       nm md q nmsrc mdsrc spsrc key hit grp rlst rnext
+                       rank rankhit newrank newk oldrank oldk pmap)
   (setq sc (bms:scan) cabs (car sc) hdrs (cadr sc) dic nil)
-  (foreach cab cabs
+  (setq pmap (bms:pairmap cabs hdrs))
+  (setq rlst nil rnext 0)
+  ;; 按 x 从左到右遍历：双表头图行序 = 段 1（左表头）在前、段 2 在后；
+  ;;   单表头图 rank 同组、组内按槽号升序，行序不受影响
+  (foreach cab (bms:xsort cabs)
     (setq sl (bms:slots (nth 3 cab)))
-    (setq hdr (bms:pair hdrs cab))
+    (setq hdr (cdr (assoc (car cab) pmap)))
     (setq hsl (if hdr (bms:slots (nth 3 hdr)) nil))
     (foreach s sl
       (setq k (car s) spec (bms:trim (nth 2 (cdr s))) qty (nth 3 (cdr s)))
@@ -337,12 +456,14 @@
              (setq nm (bms:trim (nth 0 (cdr hs)))
                    md (bms:trim (nth 1 (cdr hs)))
                    nmsrc (list (cons (car hdr) k))
-                   mdsrc (list (cons (car hdr) k)))
+                   mdsrc (list (cons (car hdr) k))
+                   grp   (car hdr))
             )
             ;; 没配到表头：柜块自己带 名称/型号 的（单块样式）就地用
             (T
              (setq nm (bms:trim (nth 0 (cdr s)))
-                   md (bms:trim (nth 1 (cdr s))))
+                   md (bms:trim (nth 1 (cdr s)))
+                   grp (car cab))
              (if (or (/= nm "") (/= md ""))
                 (setq nmsrc (list (cons (car cab) k))
                       mdsrc (list (cons (car cab) k)))
@@ -351,25 +472,55 @@
           )
           (setq q (bms:qval qty))
           (setq spsrc (list (cons (car cab) k)))
+          ;; 行序参照：grp（表头块，单块样式则用柜块自己）第一次出现
+          ;; 的先后分组，组内按槽号 k（表头/柜块内「从上往下」）升序——
+          ;; 保住表头槽位的原始上下顺序，不再被后面按名称字符串整体打乱。
+          (setq rankhit (assoc grp rlst))
+          (if rankhit
+            (setq rank (cdr rankhit))
+            (progn
+              (setq rank rnext rnext (1+ rnext))
+              (setq rlst (cons (cons grp rank) rlst))
+            )
+          )
           (setq key (strcat nm "|" md "|" spec))
           (setq hit (assoc key dic))
           (if hit
-            (setq dic (subst (list key nm md spec
-                                   (+ (nth 4 hit) q)
-                                   (bms:addu (nth 5 hit) nmsrc)
-                                   (bms:addu (nth 6 hit) mdsrc)
-                                   (bms:addu (nth 7 hit) spsrc))
-                             hit dic))
-            (setq dic (append dic (list (list key nm md spec q nmsrc mdsrc spsrc))))
+            (progn
+              ;; 同一「名称+型号+规格」在图上出现多次时，行位置取最靠前
+              ;; 的一次（rank 更小；rank 相同则 k 更小），保持与表头顺序一致
+              (setq oldrank (nth 8 hit) oldk (nth 9 hit))
+              (if (or (< rank oldrank) (and (= rank oldrank) (< k oldk)))
+                (setq newrank rank newk k)
+                (setq newrank oldrank newk oldk)
+              )
+              (setq dic (subst (list key nm md spec
+                                     (+ (nth 4 hit) q)
+                                     (bms:addu (nth 5 hit) nmsrc)
+                                     (bms:addu (nth 6 hit) mdsrc)
+                                     (bms:addu (nth 7 hit) spsrc)
+                                     newrank newk)
+                               hit dic))
+            )
+            (setq dic (append dic (list (list key nm md spec q nmsrc mdsrc spsrc rank k))))
           )
         )
       )
     )
   )
-  ;; 行序 = 「名称|型号|规格」码序（与 UPDBOM / MCP 同一套）
-  (setq keys (vl-sort (mapcar 'car dic) '(lambda (a b) (< a b))))
-  (setq hit (mapcar '(lambda (kk) (cdr (assoc kk dic))) keys))
-  hit
+  ;; 行序 = 表头/柜块「从上往下」原始顺序（按 rank 分组、组内槽号 k 升序）；
+  ;;   不再按「名称|型号|规格」码序整体重排。
+  (setq dic (vl-sort dic
+              '(lambda (a b)
+                 (if (= (nth 8 a) (nth 8 b))
+                   (< (nth 9 a) (nth 9 b))
+                   (< (nth 8 a) (nth 8 b))
+                 )
+               )
+            ))
+  (mapcar '(lambda (r) (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r)
+                              (nth 5 r) (nth 6 r) (nth 7 r)))
+          dic)
 )
 
 ;; 表头槽 -> 被几行引用（"句柄|槽号" . 行数）；用来报「连带改」
@@ -643,13 +794,14 @@
 ;; 全图扫一遍：按配到的表头分组（同一表头配给的几台柜算一排，整排
 ;;   同步压缩），没配到表头的柜各自独立压缩。
 ;;   返回 (压缩柜数 参与压缩的表头分组数 0) —— 第三项保留占位，不再用于「跳过」
-(defun bms:compactall ( / sc cabs hdrs cab hdr groups hit solo g ncab nhdr)
+(defun bms:compactall ( / sc cabs hdrs cab hdr groups hit solo g ncab nhdr pmap)
   (setq sc (bms:scan) cabs (car sc) hdrs (cadr sc))
+  (setq pmap (bms:pairmap cabs hdrs))
   (bms:dbg (strcat ">> compactall 开始：柜 " (itoa (length cabs))
                     " 台，表头 " (itoa (length hdrs)) " 个"))
   (setq ncab 0 nhdr 0 groups nil solo nil)
   (foreach cab cabs
-    (setq hdr (bms:pair hdrs cab))
+    (setq hdr (cdr (assoc (car cab) pmap)))
     (if hdr
       (progn
         (setq hit (assoc (car hdr) groups))
@@ -948,10 +1100,8 @@
                 (if (< pg (1- npage)) (action_tile "bnext" "(done_dialog 3)"))
                 (action_tile "bsmart" "(done_dialog 4)")
                 (action_tile "btable" "(done_dialog 5)")
-                ;; 焦点给第一个输入框
-                (if *bms:keys*
-                  (vl-catch-all-apply 'mode_tile (list (car (car *bms:keys*)) 2))
-                )
+                ;; 焦点放在「出材料表」按钮上
+                (vl-catch-all-apply 'mode_tile (list "btable" 2))
                 (setq r (vl-catch-all-apply 'start_dialog nil))
                 (cond
                   ((vl-catch-all-error-p r)
@@ -1335,7 +1485,9 @@
             (action_tile "wzdy" "(setq *bmt:optw* \"ZDY\")")
             (action_tile "ctr"  "(setq *bmt:optc* \"TR\")")
             (action_tile "cbr"  "(setq *bmt:optc* \"BR\")")
-            (action_tile "wcustom" "(setq *bmt:optcw* (get_tile \"wcustom\"))")
+            ;; 输入框一动（失焦/回车，含点「确定」前的失焦）就自动把
+            ;; 「自定义」单选钮选上
+            (action_tile "wcustom" "(progn (setq *bmt:optcw* (get_tile \"wcustom\")) (setq *bmt:optw* \"ZDY\") (set_tile \"wzdy\" \"1\"))")
             (action_tile "accept" "(done_dialog 1)")
             (action_tile "cancel" "(done_dialog 0)")
             (setq r (vl-catch-all-apply 'start_dialog nil))
